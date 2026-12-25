@@ -19,6 +19,10 @@ mod tree;
 mod disks;
 #[cfg(feature = "gui")]
 mod gpu;
+#[cfg(feature = "gui")]
+mod priority;
+#[cfg(feature = "gui")]
+mod startup;
 mod dupes;
 #[cfg(feature = "gui")]
 mod i18n;
@@ -48,6 +52,11 @@ fn main() {
     // Elevated child of the "Replace Task Manager" setting.
     if args.first().map(|a| a == "--taskmgr").unwrap_or(false) {
         std::process::exit(taskmgr::elevated_main(args.get(1).map(|s| s.as_str())));
+    }
+    // Elevated child of a switch in the Startup tab.
+    #[cfg(feature = "gui")]
+    if args.first().is_some_and(|a| a == "--startup") {
+        std::process::exit(startup::elevated_main(args.get(1).map(|s| s.as_str())));
     }
     // Started by Windows in place of taskmgr.exe: ignore its arguments (the taskmgr.exe path).
     let (args, via_taskmgr) = taskmgr::split_launch(args);

@@ -1,0 +1,4 @@
+NeoHtop keeps its settings in this folder, because it sits next to
+neohtop.exe. Copy the whole NeoHtop folder to take them with you.
+
+Without this folder, NeoHtop uses your Windows user account instead.

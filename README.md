@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="#processes">Processes</a> · <a href="#disks">Disks</a> · <a href="#duplicates">Duplicates</a> · <a href="#build-and-run">Build and run</a>
+  <a href="#download">Download</a> · <a href="#processes">Processes</a> · <a href="#startup">Startup</a> · <a href="#disks">Disks</a> · <a href="#duplicates">Duplicates</a> · <a href="#build-it-yourself">Build it yourself</a>
 </p>
 
 <p align="center">
@@ -21,17 +21,40 @@
 
 This version of NeoHtop is built entirely with [egui](https://github.com/emilk/egui), with no web view. It brings together the look of [NeoHtop](https://github.com/Abdenasser/neohtop) and the disk tools of [SquirrelDisk](https://github.com/adileo/squirreldisk).
 
+## Download
+
+The first release isn't out yet. Until then, [build it yourself](#build-it-yourself). These files will be on the [releases page](https://github.com/jt-ito/neohtop/releases):
+
+| Your computer | File |
+| --- | --- |
+| Windows 10 or 11 | `NeoHtop-Windows-Setup.msi`: installs for your account, no administrator needed |
+| Windows, nothing to install | `NeoHtop-Windows-Portable.zip`: unzip it and open `neohtop.exe`. Settings stay in the folder |
+| Ubuntu 22.04 or newer | `NeoHtop-Ubuntu-amd64.deb`: `sudo apt install ./NeoHtop-Ubuntu-amd64.deb` |
+| Mac, Apple or Intel processor | `NeoHtop-Mac.dmg`: drag NeoHtop to Applications |
+
+The files aren't signed with a paid certificate, so Windows and macOS warn you the first time. On Windows, choose **More info**, then **Run anyway**. On a Mac, follow the note inside the disk image. NeoHtop doesn't update itself.
+
+It's mainly tested on Windows 11. The Ubuntu and Mac versions get automatic checks only, so please report anything odd.
+
 ## Processes
 
-- **Find it fast.** Search by name or PID, filter by status, and sort by CPU, memory, run time and more. Pinned processes stay at the top.
+- **One row per app.** A browser's many processes add up to a single row. Click it to see them, or end them all at once. The button next to the page size turns this off.
+- **Find it fast.** Search by name or PID, filter by status, and sort by CPU, memory, disk use, run time and more. Pinned processes stay at the top.
 - **Look closer.** The info button shows a process's parent, executable and full command line, with a button to copy the path.
-- **End it safely.** Ending a process takes a second click, and NeoHtop first checks that it's still the same process.
-- **The whole machine at a glance.** Cards for CPU (per core), memory, GPU, storage, uptime and network, most with a short history. GPU readings need an NVIDIA card, on Windows or Linux.
+- **Right-click for more.** Open the file location, search for the name online, change the priority, or end a process along with everything it started.
+- **End it safely.** Ending anything takes a second click, and NeoHtop first checks that it's still the same process. Windows' own core processes can't be ended as a group.
+- **The whole machine at a glance.** Cards for CPU (per core), memory, GPU, storage, uptime and network, most with a short history. Click CPU, memory, GPU or network for a large graph of up to an hour.
 - **Your pace.** Refresh every 1, 1.5 or 3 seconds, or pause.
 
 <p align="center">
   <img src="egui-app/screenshots/process-details.png" alt="Details of a process: parent, status, memory, executable and command line" width="860">
 </p>
+
+<p align="center">
+  <img src="egui-app/screenshots/graph.png" alt="A large graph of network traffic over the last five minutes" width="860">
+</p>
+
+GPU load and memory work for NVIDIA, AMD and Intel on Windows, and for NVIDIA and AMD on Linux. Intel on Linux shows only the name. On a Mac you see the load and the memory in use. On Windows, the Disk column also counts reads that come from memory.
 
 ### Replace Task Manager (Windows)
 
@@ -42,6 +65,14 @@ It changes the Windows registry and adds a small scheduled task, `NeoHtopTaskMgr
 ```bat
 reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe" /v Debugger /f
 ```
+
+## Startup
+
+<p align="center">
+  <img src="egui-app/screenshots/startup.png" alt="The Startup tab: apps that start with Windows, each with a switch" width="860">
+</p>
+
+See everything that starts when you sign in to Windows, including Store apps, and switch it on or off. It works like Task Manager: the app stays installed, and you can turn it back on at any time. Entries for all users need administrator permission. This tab is on Windows only.
 
 ## Disks
 
@@ -81,11 +112,11 @@ Files are compared in full. The exceptions are large photos and videos, which ar
   <img src="egui-app/screenshots/themes.png" alt="The Processes tab in four themes: Cyberpunk, Nord, GitHub Light and Dracula" width="860">
 </p>
 
-Choose from 24 themes in NeoHtop's style, from Catppuccin to Cyberpunk, along with SquirrelDisk's own. Most of the Disks tab is available in 25 languages. The Processes tab is in English only for now.
+Choose from 24 themes in NeoHtop's style, from Catppuccin to Cyberpunk, along with SquirrelDisk's own. Most of the Disks tab is available in 25 languages. The Processes and Startup tabs are in English only for now.
 
-## Build and run
+## Build it yourself
 
-There are no ready-made downloads of this version yet. With [Rust](https://rustup.rs) installed, run:
+With [Rust](https://rustup.rs) installed, run:
 
 ```bash
 git clone https://github.com/jt-ito/neohtop.git
@@ -93,15 +124,13 @@ cd neohtop/egui-app
 cargo run --release
 ```
 
-The finished program is `egui-app/target/release/neohtop` (`neohtop.exe` on Windows). It doesn't update itself.
+The finished program is `egui-app/target/release/neohtop` (`neohtop.exe` on Windows).
 
 On Debian and Ubuntu, install these packages first:
 
 ```bash
 sudo apt install libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev
 ```
-
-So far it has mainly been tested on Windows 11. The code also targets macOS and Linux, but this version hasn't been tested there.
 
 ## Command line
 
@@ -114,7 +143,7 @@ neohtop scan <folder>     # print the largest items without opening a window
 
 ## Portable mode
 
-On Windows and Linux, create an empty folder named `portable` next to the program. NeoHtop then keeps its settings there, along with the rclone it installs and your cloud accounts. To use another folder, set the `SQUIRRELDISK_CONFIG_DIR` environment variable.
+On Windows and Linux, create an empty folder named `portable` next to the program. The portable download already has one. NeoHtop then keeps its settings there, along with the rclone it installs and your cloud accounts. To use another folder, set the `SQUIRRELDISK_CONFIG_DIR` environment variable.
 
 ## Demo mode
 
@@ -128,6 +157,7 @@ $env:MARKETING_DEMO = 1; cargo run --release
 
 NeoHtop has no ads, telemetry or update checks. It goes online only for things you ask for:
 
+- **Search online:** opens your browser with the program's name, on DuckDuckGo, when you choose it.
 - **Cloud storage:** connects to your accounts, and downloads rclone from rclone.org if you ask NeoHtop to install it.
 - **SSH scans:** connect to your server and, where possible, place a small helper in `~/.cache/squirreldisk` on it. The helper comes from SquirrelDisk's GitHub releases.
 

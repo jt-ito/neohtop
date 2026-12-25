@@ -17,5 +17,7 @@ pub mod macos;
 pub mod director;
 pub mod treemap;
 pub mod procs;
+pub mod graphs;
+pub mod startup;
 pub mod lucide;
 pub mod neothemes;

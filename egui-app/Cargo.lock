@@ -3537,7 +3537,9 @@ dependencies = [
  "tiny-skia",
  "trash",
  "ureq",
+ "windows",
  "windows-sys 0.61.2",
+ "winreg",
  "xxhash-rust",
 ]
 

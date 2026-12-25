@@ -151,7 +151,7 @@ mod imp {
     }
 
     /// Run `neohtop <flag> <value>` as administrator and wait for it. Callers verify the outcome.
-    fn elevate(flag: &str, value: &str) -> Result<(), String> {
+    pub fn elevate(flag: &str, value: &str) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let quoted = exe.display().to_string().replace('\'', "''");
@@ -290,6 +290,8 @@ mod imp {
     }
 }
 
+#[cfg(windows)]
+pub use imp::elevate;
 pub use imp::{elevated_main, focus_existing, raise_priority, run_elevated};
 
 /// What currently replaces Task Manager.

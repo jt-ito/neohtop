@@ -227,6 +227,7 @@ pub enum Screen {
     Session(usize),
     Dupes,
     Processes,
+    Startup,
 }
 
 pub struct DeleteItem {
@@ -300,6 +301,7 @@ pub struct App {
     pub gl: Option<Arc<Mutex<SunburstGl>>>,
     pub screen: Screen,
     pub procs: super::procs::Procs,
+    pub startup: super::startup::Startup,
     pub sessions: Vec<Session>,
     pub volumes: Vec<Volume>,
     pub volumes_at: Instant,
@@ -504,6 +506,7 @@ impl App {
             gl,
             screen: Screen::Processes,
             procs: Default::default(),
+            startup: Default::default(),
             sessions: Vec::new(),
             volumes: disks::list(),
             volumes_at: Instant::now(),
@@ -568,7 +571,7 @@ impl App {
             let due = |every: u64, d: &DockState| d.last.is_none_or(|l| now.duration_since(l).as_millis() as u64 >= every);
             let focus = match self.screen {
                 Screen::Session(i) => self.sessions.get(i).filter(|s| s.is_scanning()),
-                Screen::Home | Screen::Dupes | Screen::Processes => None,
+                Screen::Home | Screen::Dupes | Screen::Processes | Screen::Startup => None,
             };
             let scanning = focus.or_else(|| self.sessions.iter().find(|s| s.is_scanning()));
             let frame = if let Some(s) = scanning {
@@ -946,6 +949,10 @@ impl eframe::App for App {
             }
             Screen::Dupes => self.dupes_ui(ui, screen),
             Screen::Processes => self.procs_ui(ui, screen),
+            Screen::Startup => {
+                self.startup_ui(ui, screen);
+                self.header_bar(ui, screen);
+            }
             Screen::Session(i) => {
                 if i < self.sessions.len() {
                     self.session_ui(ui, screen, i)
@@ -1005,7 +1012,7 @@ impl eframe::App for App {
             || match self.screen {
                 Screen::Session(i) => self.sessions.get(i).is_some_and(|s| if self.settings.chart_style == "treemap" { !s.treemap.settled } else { !s.anim.settled }),
                 Screen::Home => false,
-                Screen::Processes => false,
+                Screen::Processes | Screen::Startup => false,
                 Screen::Dupes => self.dupes.as_ref().is_some_and(|d| d.is_scanning()),
             };
         if animating || (self.settings.shader_fx && matches!(self.screen, Screen::Session(_))) {

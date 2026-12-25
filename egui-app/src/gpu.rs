@@ -1,5 +1,5 @@
-//! GPU readings via NVIDIA's NVML driver library (ported from NeoHtop's gpu/nvidia.rs).
-//! Missing counters stay `None` rather than reading as idle. Non-NVIDIA GPUs are not covered yet.
+//! GPU readings: NVIDIA through its driver library (ported from NeoHtop's gpu/nvidia.rs),
+//! others through what the system reports. Missing counters stay `None` rather than reading as idle.
 
 #[derive(Clone, Debug)]
 pub struct GpuDevice {
@@ -9,8 +9,26 @@ pub struct GpuDevice {
     pub mem_total: Option<u64>,
 }
 
+/// NVIDIA if there is one, otherwise the system's main GPU.
+#[derive(Default)]
+pub struct Monitor {
+    #[cfg(any(windows, target_os = "linux"))]
+    nvidia: nvidia::Nvidia,
+    other: other::Other,
+}
+
+impl Monitor {
+    pub fn collect(&mut self) -> Option<GpuDevice> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(g) = self.nvidia.collect() {
+            return Some(g);
+        }
+        self.other.collect()
+    }
+}
+
 #[cfg(any(windows, target_os = "linux"))]
-mod imp {
+mod nvidia {
     use super::GpuDevice;
     use nvml_wrapper::Nvml;
     use std::time::{Duration, Instant};
@@ -22,43 +40,341 @@ mod imp {
     }
 
     impl Nvidia {
-        pub fn collect(&mut self) -> Vec<GpuDevice> {
+        pub fn collect(&mut self) -> Option<GpuDevice> {
             // NVML is loaded at runtime; retry every 30s if the driver is absent.
             if self.lib.is_none() && self.tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                 self.tried = Some(Instant::now());
                 self.lib = Nvml::init().ok();
             }
-            let Some(nvml) = &self.lib else { return vec![] };
+            let nvml = self.lib.as_ref()?;
             let Ok(count) = nvml.device_count() else {
                 self.lib = None;
-                return vec![];
+                return None;
             };
-            (0..count.min(8))
-                .filter_map(|i| {
-                    let d = nvml.device_by_index(i).ok()?;
-                    let mem = d.memory_info().ok();
-                    Some(GpuDevice {
-                        name: d.name().unwrap_or_else(|_| "NVIDIA graphics".into()),
-                        utilization: d.utilization_rates().ok().map(|r| r.gpu as f32).filter(|v| (0.0..=100.0).contains(v)),
-                        mem_used: mem.as_ref().map(|m| m.used),
-                        mem_total: mem.as_ref().map(|m| m.total).filter(|v| *v > 0),
-                    })
+            (0..count.min(8)).find_map(|i| {
+                let d = nvml.device_by_index(i).ok()?;
+                let mem = d.memory_info().ok();
+                Some(GpuDevice {
+                    name: d.name().unwrap_or_else(|_| "NVIDIA graphics".into()),
+                    utilization: d.utilization_rates().ok().map(|r| r.gpu as f32).filter(|v| (0.0..=100.0).contains(v)),
+                    mem_used: mem.as_ref().map(|m| m.used),
+                    mem_total: mem.as_ref().map(|m| m.total).filter(|v| *v > 0),
                 })
-                .collect()
+            })
         }
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
-mod imp {
+/// Windows: the performance counters behind Task Manager's own GPU figures.
+#[cfg(windows)]
+mod other {
     use super::GpuDevice;
+    use std::collections::HashMap;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+    use windows_sys::Win32::System::Performance::{
+        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
+        PDH_MORE_DATA,
+    };
+
+    /// From pdh.h: more than 100% stays as it is.
+    const PDH_FMT_NOCAP100: u32 = 0x8000;
+
+    struct Adapter {
+        name: String,
+        /// As in the counters' names: "luid_0x00000000_0x0000c2f3".
+        luid: String,
+        /// Its own memory, or for a GPU built into the processor what it may borrow.
+        total: u64,
+        shared: bool,
+    }
+
+    /// The real GPU with the most memory of its own.
+    fn main_adapter() -> Option<Adapter> {
+        // SAFETY: plain calls on COM objects the wrapper owns.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            let best = (0..16)
+                .map_while(|i| factory.EnumAdapters1(i).ok())
+                .filter_map(|a| a.GetDesc1().ok())
+                .filter(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+                .max_by_key(|d| d.DedicatedVideoMemory)?;
+            let shared = best.DedicatedVideoMemory < 512 << 20;
+            Some(Adapter {
+                name: String::from_utf16_lossy(&best.Description).trim_end_matches('\0').trim().to_string(),
+                luid: format!("luid_0x{:08x}_0x{:08x}", best.AdapterLuid.HighPart, best.AdapterLuid.LowPart),
+                total: if shared { best.SharedSystemMemory } else { best.DedicatedVideoMemory } as u64,
+                shared,
+            })
+        }
+    }
+
+    struct Counters {
+        query: PDH_HQUERY,
+        load: PDH_HCOUNTER,
+        memory: PDH_HCOUNTER,
+    }
+
+    impl Drop for Counters {
+        fn drop(&mut self) {
+            // SAFETY: opened in `new`, closed once.
+            unsafe { PdhCloseQuery(self.query) };
+        }
+    }
+
+    impl Counters {
+        fn new(shared: bool) -> Option<Counters> {
+            let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+            let mut c = Counters { query: std::ptr::null_mut(), load: std::ptr::null_mut(), memory: std::ptr::null_mut() };
+            // SAFETY: valid null-terminated strings and out-pointers.
+            unsafe {
+                if PdhOpenQueryW(std::ptr::null(), 0, &mut c.query) != 0 {
+                    std::mem::forget(c);
+                    return None;
+                }
+                let memory = if shared { r"\GPU Adapter Memory(*)\Shared Usage" } else { r"\GPU Adapter Memory(*)\Dedicated Usage" };
+                let ok = PdhAddEnglishCounterW(c.query, wide(r"\GPU Engine(*)\Utilization Percentage").as_ptr(), 0, &mut c.load) == 0
+                    && PdhAddEnglishCounterW(c.query, wide(memory).as_ptr(), 0, &mut c.memory) == 0;
+                ok.then_some(c)
+            }
+        }
+
+        /// A counter's current values by name (lower case).
+        fn values(&self, counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
+            let (mut size, mut n) = (0u32, 0u32);
+            let mut buf: Vec<u64> = Vec::new();
+            // the list may grow between two calls
+            for _ in 0..4 {
+                // SAFETY: the buffer is `size` bytes long and aligned for the items.
+                let st = unsafe { PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, &mut size, &mut n, if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr().cast() }) };
+                match st {
+                    0 if !buf.is_empty() => {
+                        // SAFETY: PDH filled `n` items, whose names lie in the same buffer.
+                        return unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(), n as usize) }
+                            .iter()
+                            .filter(|i| i.FmtValue.CStatus <= 1)
+                            .map(|i| unsafe {
+                                let len = (0..512).take_while(|k| *i.szName.add(*k) != 0).count();
+                                (String::from_utf16_lossy(std::slice::from_raw_parts(i.szName, len)).to_lowercase(), i.FmtValue.Anonymous.doubleValue)
+                            })
+                            .collect();
+                    }
+                    PDH_MORE_DATA => {
+                        size += 4096;
+                        buf = vec![0; size as usize / 8 + 1];
+                    }
+                    _ => break,
+                }
+            }
+            Vec::new()
+        }
+    }
+
+    /// Asks in the background: opening the counters can take half a second.
     #[derive(Default)]
-    pub struct Nvidia;
-    impl Nvidia {
-        pub fn collect(&mut self) -> Vec<GpuDevice> {
-            vec![]
+    pub struct Other {
+        ask: Option<mpsc::Sender<()>>,
+        last: Arc<Mutex<Option<GpuDevice>>>,
+    }
+
+    impl Other {
+        /// The latest answer, while the next one is on its way.
+        pub fn collect(&mut self) -> Option<GpuDevice> {
+            let ask = self.ask.get_or_insert_with(|| {
+                let (tx, rx) = mpsc::channel();
+                let last = self.last.clone();
+                std::thread::spawn(move || {
+                    let mut reader = Reader::default();
+                    while rx.recv().is_ok() {
+                        while rx.try_recv().is_ok() {} // one answer for all that wait
+                        let gpu = reader.collect();
+                        *last.lock().unwrap() = gpu;
+                    }
+                });
+                tx
+            });
+            let _ = ask.send(());
+            self.last.lock().unwrap().clone()
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Reader {
+        gpu: Option<(Adapter, Counters)>,
+        tried: Option<Instant>,
+    }
+
+    impl Reader {
+        pub fn collect(&mut self) -> Option<GpuDevice> {
+            if self.gpu.is_none() && self.tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                self.tried = Some(Instant::now());
+                self.gpu = main_adapter().and_then(|a| Counters::new(a.shared).map(|c| (a, c)));
+            }
+            let (a, c) = self.gpu.as_ref()?;
+            // SAFETY: the query is open.
+            if unsafe { PdhCollectQueryData(c.query) } != 0 {
+                self.gpu = None; // e.g. the driver was replaced
+                return None;
+            }
+            let memory: Vec<(String, f64)> = c.values(c.memory).into_iter().filter(|(n, _)| n.contains(&a.luid)).collect();
+            Some(GpuDevice {
+                name: a.name.clone(),
+                utilization: busiest(&c.values(c.load), &a.luid),
+                mem_used: (!memory.is_empty()).then(|| memory.iter().map(|m| m.1).sum::<f64>() as u64),
+                mem_total: Some(a.total).filter(|t| *t > 0),
+            })
+        }
+    }
+
+    /// Like Task Manager: the busiest part of the GPU (3D, video…), over all processes.
+    pub fn busiest(values: &[(String, f64)], luid: &str) -> Option<f32> {
+        let mut parts: HashMap<&str, f64> = HashMap::new();
+        for (name, v) in values {
+            if let Some(i) = name.find(luid) {
+                *parts.entry(&name[i..]).or_default() += v;
+            }
+        }
+        parts.into_values().max_by(f64::total_cmp).map(|v| v.clamp(0.0, 100.0) as f32)
+    }
+}
+
+/// Linux: AMD reports load and memory. Intel only tells administrators, so just its name.
+#[cfg(target_os = "linux")]
+mod other {
+    use super::GpuDevice;
+    use std::path::Path;
+
+    #[derive(Default)]
+    pub struct Other;
+
+    impl Other {
+        pub fn collect(&mut self) -> Option<GpuDevice> {
+            read(Path::new("/sys/class/drm"))
+        }
+    }
+
+    pub fn read(drm: &Path) -> Option<GpuDevice> {
+        let cards = std::fs::read_dir(drm).ok()?.flatten().filter(|e| {
+            // "card0", not its outputs "card0-DP-1"
+            e.file_name().to_str().and_then(|n| n.strip_prefix("card")).is_some_and(|n| n.parse::<u32>().is_ok())
+        });
+        cards
+            .filter_map(|e| {
+                let dir = e.path().join("device");
+                let text = |f: &str| std::fs::read_to_string(dir.join(f)).ok().map(|s| s.trim().to_string());
+                let maker = match text("vendor")?.as_str() {
+                    "0x1002" => "AMD graphics",
+                    "0x8086" => "Intel graphics",
+                    _ => return None,
+                };
+                let number = |f: &str| text(f).and_then(|s| s.parse::<u64>().ok());
+                Some(GpuDevice {
+                    name: text("product_name").filter(|n| !n.is_empty()).unwrap_or(maker.into()),
+                    utilization: number("gpu_busy_percent").map(|v| v.min(100) as f32),
+                    mem_used: number("mem_info_vram_used"),
+                    mem_total: number("mem_info_vram_total").filter(|v| *v > 0),
+                })
+            })
+            .max_by_key(|g| g.mem_total)
+    }
+}
+
+/// macOS: what the graphics driver tells `ioreg`, asked in the background.
+#[cfg(target_os = "macos")]
+mod other {
+    use super::GpuDevice;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    pub struct Other {
+        last: Arc<Mutex<Option<GpuDevice>>>,
+    }
+
+    impl Other {
+        pub fn collect(&mut self) -> Option<GpuDevice> {
+            // one question at a time: the thread holds the other reference
+            if Arc::strong_count(&self.last) == 1 {
+                let last = self.last.clone();
+                std::thread::spawn(move || {
+                    let out = std::process::Command::new("/usr/sbin/ioreg").args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"]).output();
+                    let gpu = out.ok().and_then(|o| super::from_ioreg(&String::from_utf8_lossy(&o.stdout)));
+                    *last.lock().unwrap() = gpu;
+                });
+            }
+            self.last.lock().unwrap().clone()
         }
     }
 }
 
-pub use imp::Nvidia;
+#[cfg(any(target_os = "macos", test))]
+fn from_ioreg(text: &str) -> Option<GpuDevice> {
+    let after = |key: &str| text.split_once(key).map(|(_, rest)| rest);
+    let number = |key: &str| -> Option<u64> {
+        let digits: String = after(key)?.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    };
+    let utilization = number("\"Device Utilization %\"=").map(|v| v.min(100) as f32);
+    let name = after("\"model\" = ").and_then(|s| s.split('"').nth(1)).map(str::to_string);
+    if utilization.is_none() && name.is_none() {
+        return None;
+    }
+    // Apple's chips share the computer's memory: only what's in use means something
+    Some(GpuDevice { name: name.unwrap_or("Graphics".into()), utilization, mem_used: number("\"In use system memory\"="), mem_total: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_figures() {
+        let text = r#"+-o AGXAcceleratorG13G  <class AGXAcceleratorG13G>
+    {
+      "model" = "Apple M1"
+      "PerformanceStatistics" = {"In use system memory"=436207616,"Device Utilization %"=37,"Renderer Utilization %"=30}
+    }"#;
+        let g = from_ioreg(text).unwrap();
+        assert_eq!((g.name.as_str(), g.utilization, g.mem_used), ("Apple M1", Some(37.0), Some(436207616)));
+        assert!(from_ioreg("").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn load_is_the_busiest_part() {
+        let v = [("pid_1_luid_0x0_0xa_phys_0_eng_0_engtype_3d", 20.0), ("pid_2_luid_0x0_0xa_phys_0_eng_0_engtype_3d", 15.0), ("pid_1_luid_0x0_0xa_phys_0_eng_1_engtype_copy", 30.0), ("pid_1_luid_0x0_0xb_phys_0_eng_0_engtype_3d", 90.0)];
+        let v: Vec<(String, f64)> = v.iter().map(|(n, x)| (n.to_string(), *x)).collect();
+        assert_eq!(other::busiest(&v, "luid_0x0_0xa"), Some(35.0));
+        assert_eq!(other::busiest(&v, "luid_0x0_0xc"), None);
+    }
+
+    /// Prints this computer's figures from both sources side by side.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn compare_sources() {
+        let (mut n, mut o) = (nvidia::Nvidia::default(), other::Other::default());
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let g = o.collect();
+            println!("{:?} in {:?}\n  driver: {:?}", g, t.elapsed(), n.collect());
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn amd_files() {
+        let dir = std::env::temp_dir().join(format!("neohtop-drm-{}", std::process::id()));
+        let dev = dir.join("card1/device");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::create_dir_all(dir.join("card1-DP-1")).unwrap();
+        for (f, v) in [("vendor", "0x1002\n"), ("gpu_busy_percent", "42\n"), ("mem_info_vram_used", "1000\n"), ("mem_info_vram_total", "8000\n")] {
+            std::fs::write(dev.join(f), v).unwrap();
+        }
+        let g = other::read(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let g = g.unwrap();
+        assert_eq!((g.name.as_str(), g.utilization, g.mem_used, g.mem_total), ("AMD graphics", Some(42.0), Some(1000), Some(8000)));
+    }
+}

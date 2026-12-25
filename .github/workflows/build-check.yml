@@ -1,9 +1,8 @@
 name: Build Check
 
+# Only by hand, to save Actions minutes. To check every change again, add
+# `pull_request:` and `push: { branches: [main] }` below.
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
   workflow_call:
     inputs:

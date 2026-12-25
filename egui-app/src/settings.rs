@@ -64,6 +64,8 @@ pub struct Settings {
     pub folder_menu: bool,
     /// The `neohtop` command was set up (or tried) at first launch.
     pub cli_offered: bool,
+    /// Processes tab: one row per app, which opens to its processes.
+    pub group_apps: bool,
 }
 
 impl Default for Settings {
@@ -82,6 +84,7 @@ impl Default for Settings {
             backup_remote: None,
             folder_menu: false,
             cli_offered: false,
+            group_apps: true,
         }
     }
 }

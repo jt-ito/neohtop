@@ -13,14 +13,16 @@ use sysinfo::{Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System, Up
 pub const HEADER_H: f32 = 48.0;
 /// Width of the minimise / maximise / close buttons at the top right.
 pub const CAPTION_W: f32 = if cfg!(target_os = "macos") { 0.0 } else { 138.0 };
+/// Width of a tab.
+const TAB_W: f32 = 92.0;
 const TOOLBAR_H: f32 = 56.0;
 const ROW_H: f32 = 36.0;
 const CARDS_H: f32 = 240.0;
 const HIST: usize = 80;
 const PAD: f32 = 16.0;
 const PER_PAGE: [usize; 4] = [15, 25, 50, 100];
-// column weights: name, pid, status, cpu, ram, virt, run time, actions
-const COLS: [f32; 8] = [3.0, 1.0, 1.3, 1.0, 1.2, 1.2, 1.5, 1.6];
+// column weights: name, pid, status, cpu, ram, virt, disk, run time, actions
+const COLS: [f32; 9] = [2.7, 0.9, 1.3, 1.0, 1.1, 1.1, 1.2, 1.4, 1.7];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SortBy {
@@ -30,9 +32,11 @@ pub enum SortBy {
     Cpu,
     Ram,
     Virt,
+    Disk,
     Run,
 }
 
+#[derive(Clone)]
 pub struct Row {
     pub pid: u32,
     pub name: String,
@@ -40,12 +44,62 @@ pub struct Row {
     pub cpu: f32,
     pub ram: u64,
     pub virt: u64,
+    /// Bytes read and written per second. Windows counts reads served from memory too.
+    pub disk: f64,
     pub run: u64,
     pub exe: Option<std::path::PathBuf>,
     pub cmd: String,
     pub ppid: Option<u32>,
     /// Start time: tells a process from a later one with the same pid.
     pub start: u64,
+}
+
+impl Row {
+    /// Processes of the same program belong to one app.
+    /// ponytail: helpers with a program of their own (web views) are listed apart
+    fn app(&self) -> String {
+        self.exe.as_ref().map_or_else(|| self.name.clone(), |e| e.to_string_lossy().to_lowercase())
+    }
+
+    /// Ending all of these, or everything they started, would take the session down.
+    fn core(&self) -> bool {
+        const CORE: &[&str] = &[
+            "system", "registry", "memory compression", "secure system", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe", "svchost.exe", "explorer.exe",
+            "userinit.exe", "sihost.exe", "dwm.exe", "systemd", "init", "launchd", "kernel_task", "windowserver", "loginwindow", "gnome-shell", "gnome-session-binary", "gdm3", "xorg", "plasmashell", "kwin_wayland",
+        ];
+        self.pid <= 4 || CORE.contains(&self.name.to_lowercase().as_str())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    One,
+    /// An app: how many processes it has, and whether they're shown.
+    Head(usize, bool),
+    /// A process below its app.
+    Child,
+}
+
+/// A line of the table. For an app, `row` adds up its processes.
+struct Line {
+    row: Row,
+    kind: Kind,
+}
+
+/// What a click on "end" is about. Processes go by pid and start time.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum End {
+    One(u32, u64),
+    /// A process and everything it started.
+    Tree(u32, u64),
+    /// All processes of an app (see [`Row::app`]).
+    App(String),
+}
+
+/// One reading of the graphs: processor, memory, GPU (%), received and sent (bytes/s).
+pub struct Sample {
+    pub at: Instant,
+    pub v: [f32; 5],
 }
 
 pub struct Procs {
@@ -59,12 +113,13 @@ pub struct Procs {
     pub disk_total: u64,
     pub disk_used: u64,
     disk_at: Instant,
-    pub cpu_hist: VecDeque<f32>,
-    pub mem_hist: VecDeque<f32>,
-    pub gpu_hist: VecDeque<f32>,
-    pub net_hist: VecDeque<f32>,
+    /// The last hour of readings.
+    pub hist: VecDeque<Sample>,
+    /// Card shown as a large graph (its place in [`Sample::v`]), and the minutes it covers.
+    pub graph: Option<usize>,
+    pub graph_min: u64,
     pub gpu: Option<crate::gpu::GpuDevice>,
-    gpu_mon: crate::gpu::Nvidia,
+    gpu_mon: crate::gpu::Monitor,
     nets: Networks,
     net_at: Instant,
     pub net_rx: f64,
@@ -78,11 +133,18 @@ pub struct Procs {
     pub page: usize,
     pub per_page: usize,
     pub pinned: Vec<u32>,
-    /// Process (pid, start time) awaiting a second click on its kill button, and since when.
-    pub confirm: Option<(u32, u64, Instant)>,
+    /// What awaits a second click to be ended, and since when.
+    pub confirm: Option<(End, Instant)>,
+    pub grouped: bool,
+    /// Apps whose processes are shown.
+    open: std::collections::HashSet<String>,
+    /// The right-click menu: where, on what, and that process's priority.
+    ctx: Option<(Pos2, End, Option<usize>)>,
+    /// When disk use was last read, if ever.
+    io_at: Option<Instant>,
     pub paused: bool,
     pub interval_ms: u64,
-    /// Open header dropdown: 1 = themes, 2 = more.
+    /// Open dropdown: 1 = themes, 2 = more, 3 = rows per page, 4 = status, 5 = right-click, 6 = its priorities.
     pub menu: u8,
     /// Pid shown in the details dialog.
     pub details: Option<u32>,
@@ -111,6 +173,8 @@ struct NtProc {
     cpu: i64,
     ram: u64,
     private: u64,
+    /// Bytes read and written so far.
+    io: u64,
 }
 
 #[cfg(windows)]
@@ -138,9 +202,10 @@ fn nt_processes() -> std::collections::HashMap<u32, NtProc> {
         // SAFETY: the whole struct lies inside the buffer (checked above); it is plain data.
         let i: Info = unsafe { buf.as_ptr().cast::<u8>().add(at).cast::<Info>().read_unaligned() };
         let time = |k: usize| i64::from_le_bytes(i.Reserved1[k..k + 8].try_into().unwrap());
+        // Reserved7 holds: number of reads, writes and others, then the bytes of each.
         // Reserved1 holds: ... creation (24), user (32) and kernel (40) time
         let start = (time(24) / 10_000_000 - 11_644_473_600).max(0) as u64;
-        out.insert(i.UniqueProcessId as usize as u32, NtProc { start, cpu: time(32) + time(40), ram: i.WorkingSetSize as u64, private: i.PagefileUsage as u64 });
+        out.insert(i.UniqueProcessId as usize as u32, NtProc { start, cpu: time(32) + time(40), ram: i.WorkingSetSize as u64, private: i.PagefileUsage as u64, io: (i.Reserved7[3] + i.Reserved7[4]) as u64 });
         if i.NextEntryOffset == 0 {
             break;
         }
@@ -164,10 +229,9 @@ impl Default for Procs {
             disk_total: 0,
             disk_used: 0,
             disk_at: Instant::now() - Duration::from_secs(60),
-            cpu_hist: VecDeque::new(),
-            mem_hist: VecDeque::new(),
-            gpu_hist: VecDeque::new(),
-            net_hist: VecDeque::new(),
+            hist: VecDeque::new(),
+            graph: None,
+            graph_min: 5,
             gpu: None,
             gpu_mon: Default::default(),
             nets: Networks::new_with_refreshed_list(),
@@ -184,6 +248,10 @@ impl Default for Procs {
             per_page: 25,
             pinned: Vec::new(),
             confirm: None,
+            grouped: true,
+            open: Default::default(),
+            ctx: None,
+            io_at: None,
             paused: false,
             interval_ms: 1500,
             menu: 0,
@@ -220,7 +288,7 @@ fn load_icon(_: &egui::Context, _: &std::path::Path) -> Option<egui::TextureHand
 
 impl Procs {
     /// Cached icon for an executable; at most `budget` new lookups per frame so the UI never stalls.
-    fn icon_for(&mut self, ctx: &egui::Context, exe: &std::path::Path, budget: &mut u32) -> Option<egui::TextureHandle> {
+    pub fn icon_for(&mut self, ctx: &egui::Context, exe: &std::path::Path, budget: &mut u32) -> Option<egui::TextureHandle> {
         if let Some(e) = self.icons.get(exe) {
             return e.clone();
         }
@@ -247,13 +315,6 @@ fn status_name(s: String) -> String {
     }
 }
 
-fn push(h: &mut VecDeque<f32>, v: f32) {
-    if h.len() >= HIST {
-        h.pop_front();
-    }
-    h.push_back(v);
-}
-
 fn fmt_run(secs: u64) -> String {
     format!("{}h {}m {}s", secs / 3600, secs / 60 % 60, secs % 60)
 }
@@ -277,7 +338,7 @@ impl Procs {
         self.sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_cpu().with_memory().with_exe(UpdateKind::OnlyIfNotSet).with_cmd(UpdateKind::OnlyIfNotSet),
+            ProcessRefreshKind::nothing().with_cpu().with_memory().with_disk_usage().with_exe(UpdateKind::OnlyIfNotSet).with_cmd(UpdateKind::OnlyIfNotSet),
         );
         self.cores = self.sys.cpus().iter().map(|c| c.cpu_usage()).collect();
         self.cpu_total = self.sys.global_cpu_usage();
@@ -289,13 +350,10 @@ impl Procs {
         let (rx, tx) = self.nets.iter().fold((0u64, 0u64), |a, (_, n)| (a.0 + n.received(), a.1 + n.transmitted()));
         self.net_rx = rx as f64 / el;
         self.net_tx = tx as f64 / el;
-        self.gpu = self.gpu_mon.collect().into_iter().next();
+        self.gpu = self.gpu_mon.collect();
         let la = System::load_average();
         self.load = [la.one, la.five, la.fifteen];
-        push(&mut self.cpu_hist, self.cpu_total);
-        push(&mut self.mem_hist, if self.mem_total > 0 { self.mem_used as f32 / self.mem_total as f32 * 100.0 } else { 0.0 });
-        push(&mut self.gpu_hist, self.gpu.as_ref().and_then(|g| g.utilization).unwrap_or(0.0));
-        push(&mut self.net_hist, self.net_rx as f32);
+        self.record(self.at);
         if self.disk_at.elapsed() > Duration::from_secs(10) {
             self.disk_at = Instant::now();
             let disks = Disks::new_with_refreshed_list();
@@ -304,6 +362,8 @@ impl Procs {
         }
         // sysinfo reports 100% per core; Task Manager (Windows) shows share of the whole CPU.
         let scale = if cfg!(windows) { self.cores.len().max(1) as f32 } else { 1.0 };
+        // the first reading counts from each program's start: no speed yet
+        let io_span = self.io_at.replace(Instant::now()).map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64().max(0.001));
         self.rows = self
             .sys
             .processes()
@@ -315,6 +375,7 @@ impl Procs {
                 cpu: p.cpu_usage() / scale,
                 ram: p.memory(),
                 virt: p.virtual_memory(),
+                disk: (p.disk_usage().read_bytes + p.disk_usage().written_bytes) as f64 / io_span,
                 run: if p.start_time() == 0 { 0 } else { p.run_time() },
                 exe: p.exe().map(|e| e.to_path_buf()),
                 cmd: p.cmd().iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
@@ -325,6 +386,20 @@ impl Procs {
         self.name_scripts = self.rows.iter().fold(self.name_scripts, |bits, r| bits | crate::i18n::scripts_of(&r.name) | crate::i18n::scripts_of(&r.cmd));
         #[cfg(windows)]
         self.fill_protected();
+    }
+
+    fn record(&mut self, at: Instant) {
+        let mem = if self.mem_total > 0 { self.mem_used as f32 / self.mem_total as f32 * 100.0 } else { 0.0 };
+        let gpu = self.gpu.as_ref().and_then(|g| g.utilization).unwrap_or(0.0);
+        self.hist.push_back(Sample { at, v: [self.cpu_total, mem, gpu, self.net_rx as f32, self.net_tx as f32] });
+        while self.hist.front().is_some_and(|s| at.duration_since(s.at) > Duration::from_secs(3600)) {
+            self.hist.pop_front();
+        }
+    }
+
+    /// The readings a card's small graph shows.
+    fn recent(&self, k: usize) -> Vec<f32> {
+        self.hist.iter().skip(self.hist.len().saturating_sub(HIST)).map(|s| s.v[k]).collect()
     }
 
     /// `MARKETING_DEMO`: an invented computer, nothing read from this one.
@@ -361,8 +436,8 @@ impl Procs {
         ];
         // a smooth, repeatable wobble around 0
         let wave = |k: f32, step: f32| ((step * 0.37 + k * 1.9).sin() + (step * 0.91 + k * 0.7).sin() * 0.6) / 1.6;
-        let first = self.cpu_hist.is_empty();
-        for _ in 0..if first { HIST } else { 1 } {
+        let steps = if self.hist.is_empty() { 600 } else { 1 };
+        for k in 0..steps {
             self.demo_step += 1;
             let s = self.demo_step as f32;
             self.cpu_total = 48.0 + 14.0 * wave(0.0, s);
@@ -372,10 +447,8 @@ impl Procs {
             let gpu = 63.0 + 17.0 * wave(2.0, s);
             self.gpu = Some(crate::gpu::GpuDevice { name: "Demo Graphics".into(), utilization: Some(gpu), mem_used: Some(6_800 * MB), mem_total: Some(12_000 * MB) });
             self.mem_total = 32_000 * MB;
-            push(&mut self.cpu_hist, self.cpu_total);
-            push(&mut self.mem_hist, self.mem_used as f32 / self.mem_total as f32 * 100.0);
-            push(&mut self.gpu_hist, gpu);
-            push(&mut self.net_hist, self.net_rx as f32);
+            let ago = Duration::from_millis(self.interval_ms * (steps - 1 - k));
+            self.record(self.at.checked_sub(ago).unwrap_or(self.at));
         }
         let s = self.demo_step as f32;
         self.cores = (0..8).map(|k| (self.cpu_total + 30.0 * wave(k as f32 + 5.0, s)).clamp(2.0, 100.0)).collect();
@@ -392,6 +465,7 @@ impl Procs {
                     cpu: cpu * (1.0 + 0.15 * wave(k as f32, s)),
                     ram: ram * MB,
                     virt: ram * MB * 13 / 10,
+                    disk: if k < 12 { (cpu * 0.6 * (1.0 + wave(k as f32 + 9.0, s))) as f64 * MB as f64 } else { 0.0 },
                     run: minutes * 60 + self.demo_step * self.interval_ms / 1000,
                     cmd: format!("\"{exe}\" {args}"),
                     exe: Some(exe.into()),
@@ -417,11 +491,28 @@ impl Procs {
             r.run = now.saturating_sub(p.start);
             r.ram = p.ram;
             r.virt = p.private;
-            r.cpu = old.get(&r.pid).filter(|o| o.start == p.start).map_or(0.0, |o| ((p.cpu - o.cpu) as f64 / span * 100.0).clamp(0.0, 100.0) as f32);
+            let Some(o) = old.get(&r.pid).filter(|o| o.start == p.start) else { continue };
+            r.cpu = ((p.cpu - o.cpu) as f64 / span * 100.0).clamp(0.0, 100.0) as f32;
+            r.disk = p.io.saturating_sub(o.io) as f64 / at.elapsed().as_secs_f64().max(0.001);
         }
     }
 
-    fn visible(&self) -> Vec<&Row> {
+    fn order(&self, a: &Row, b: &Row) -> std::cmp::Ordering {
+        let o = match self.sort {
+            SortBy::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortBy::Pid => a.pid.cmp(&b.pid),
+            SortBy::Status => a.status.cmp(&b.status),
+            SortBy::Cpu => a.cpu.total_cmp(&b.cpu),
+            SortBy::Ram => a.ram.cmp(&b.ram),
+            SortBy::Virt => a.virt.cmp(&b.virt),
+            SortBy::Disk => a.disk.total_cmp(&b.disk),
+            SortBy::Run => a.run.cmp(&b.run),
+        };
+        if self.desc { o.reverse() } else { o }
+    }
+
+    /// The table's lines, and how many processes they stand for.
+    fn lines(&self) -> (Vec<Line>, usize) {
         let q = self.search.trim().to_lowercase();
         let mut v: Vec<&Row> = self
             .rows
@@ -429,38 +520,113 @@ impl Procs {
             .filter(|r| self.status.as_ref().is_none_or(|s| &r.status == s))
             .filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q) || r.pid.to_string() == q)
             .collect();
-        v.sort_by(|a, b| {
-            let o = match self.sort {
-                SortBy::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SortBy::Pid => a.pid.cmp(&b.pid),
-                SortBy::Status => a.status.cmp(&b.status),
-                SortBy::Cpu => a.cpu.total_cmp(&b.cpu),
-                SortBy::Ram => a.ram.cmp(&b.ram),
-                SortBy::Virt => a.virt.cmp(&b.virt),
-                SortBy::Run => a.run.cmp(&b.run),
-            };
-            if self.desc { o.reverse() } else { o }
-        });
+        let total = v.len();
+        v.sort_by(|a, b| self.order(a, b));
+        let mut apps: std::collections::HashMap<String, Vec<&Row>> = Default::default();
+        for r in v {
+            // not grouped: each process is its own "app"
+            apps.entry(if self.grouped { r.app() } else { r.pid.to_string() }).or_default().push(r);
+        }
+        let mut heads: Vec<(Row, String, Vec<&Row>)> = apps
+            .into_iter()
+            .map(|(key, rows)| {
+                // the oldest process speaks for the app
+                let mut sum = (*rows.iter().min_by_key(|r| (r.start, r.pid)).unwrap()).clone();
+                sum.cpu = rows.iter().map(|r| r.cpu).sum();
+                sum.ram = rows.iter().map(|r| r.ram).sum();
+                sum.virt = rows.iter().map(|r| r.virt).sum();
+                sum.disk = rows.iter().map(|r| r.disk).sum();
+                if let Some(r) = rows.iter().find(|r| r.status == "Running") {
+                    sum.status = r.status.clone();
+                }
+                (sum, key, rows)
+            })
+            .collect();
+        // equal ones by pid, so they don't jump about
+        heads.sort_by(|a, b| self.order(&a.0, &b.0).then(a.0.pid.cmp(&b.0.pid)));
         // pinned processes always float to the top
-        v.sort_by_key(|r| !self.pinned.contains(&r.pid));
+        heads.sort_by_key(|h| !h.2.iter().any(|r| self.pinned.contains(&r.pid)));
+        let mut out = Vec::new();
+        for (row, key, rows) in heads {
+            if rows.len() == 1 {
+                out.push(Line { row, kind: Kind::One });
+                continue;
+            }
+            let open = self.open.contains(&key);
+            out.push(Line { row, kind: Kind::Head(rows.len(), open) });
+            if open {
+                out.extend(rows.into_iter().map(|r| Line { row: r.clone(), kind: Kind::Child }));
+            }
+        }
+        (out, total)
+    }
+
+    /// The processes `end` is about, in the order to end them: NeoHtop itself last.
+    fn targets(&self, end: &End) -> Vec<&Row> {
+        let mut v: Vec<&Row> = match end {
+            End::One(pid, start) => self.rows.iter().filter(|r| (r.pid, r.start) == (*pid, *start)).collect(),
+            End::App(key) => self.rows.iter().filter(|r| r.app() == *key).collect(),
+            End::Tree(pid, start) => {
+                let mut v: Vec<&Row> = self.rows.iter().filter(|r| (r.pid, r.start) == (*pid, *start)).collect();
+                let mut i = 0;
+                while i < v.len() {
+                    let p = v[i];
+                    // a "child" older than its parent belonged to an earlier process with that pid
+                    let kids = self.rows.iter().filter(|r| r.ppid == Some(p.pid) && r.start >= p.start && !r.core());
+                    let kids: Vec<&Row> = kids.filter(|r| v.iter().all(|x| x.pid != r.pid)).collect();
+                    v.extend(kids);
+                    i += 1;
+                }
+                v
+            }
+        };
+        if !matches!(end, End::One(..)) && v.first().is_none_or(|r| r.core()) {
+            return Vec::new();
+        }
+        v.sort_by_key(|r| r.pid == std::process::id());
         v
     }
 
-    fn kill(&mut self, pid: u32, start: u64) {
-        if crate::scan::demo::enabled() {
-            self.confirm = None;
-            return; // the pid is invented: it may be a real process here
-        }
-        // look again first: the row may be old (paused) and the pid someone else's by now
+    /// Is this still the process we listed? The row may be old (paused) and the pid someone else's by now.
+    fn same(&mut self, pid: u32, start: u64) -> Option<&sysinfo::Process> {
         let id = sysinfo::Pid::from_u32(pid);
         self.sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, ProcessRefreshKind::nothing());
-        let ok = self.sys.process(id).filter(|p| p.start_time() == start).is_some_and(|p| p.kill());
-        self.error = (!ok).then(|| format!("Could not kill process {pid} (access denied or already gone)"));
+        self.sys.process(id).filter(|p| p.start_time() == start)
+    }
+
+    fn end(&mut self, end: &End) {
         self.confirm = None;
-        if ok {
-            self.rows.retain(|r| r.pid != pid);
+        if crate::scan::demo::enabled() {
+            return; // the pids are invented: they may be real processes here
         }
+        let list: Vec<(u32, u64)> = self.targets(end).iter().map(|r| (r.pid, r.start)).collect();
+        let many = list.len();
+        let mut failed = Vec::new();
+        for (pid, start) in list {
+            if self.same(pid, start).is_some_and(|p| p.kill()) {
+                self.rows.retain(|r| r.pid != pid);
+            } else {
+                failed.push((pid, start));
+            }
+        }
+        // of several, some leave by themselves once the others are gone
+        if many > 1 {
+            failed.retain(|(pid, start)| self.same(*pid, *start).is_some());
+        }
+        self.error = match (failed.len(), many) {
+            (0, 1..) => None,
+            (_, 0 | 1) => Some("Could not end the process (access denied or already gone)".into()),
+            (n, _) => Some(format!("Could not end {n} of {many} processes (access denied)")),
+        };
         self.at = Instant::now() - Duration::from_secs(10);
+    }
+
+    fn set_priority(&mut self, pid: u32, start: u64, level: usize) {
+        if crate::scan::demo::enabled() {
+            return;
+        }
+        let ok = self.same(pid, start).is_some() && crate::priority::set(pid, level);
+        self.error = (!ok).then(|| format!("Could not change the priority of process {pid} (access denied or already gone)"));
     }
 
     /// "2m · 0–100%": what the history graphs cover at the current speed.
@@ -473,7 +639,7 @@ impl Procs {
 
 }
 
-fn pill(ui: &mut Ui, rect: Rect, id: Id, label: &str, t: &Theme, active: bool) -> egui::Response {
+pub fn pill(ui: &mut Ui, rect: Rect, id: Id, label: &str, t: &Theme, active: bool) -> egui::Response {
     let resp = ui.interact(rect, id, Sense::click());
     let fill = if active { with_alpha(t.accent, 0.25) } else if resp.hovered() { t.surface_hi } else { t.surface };
     let stroke = if active { t.accent } else { t.stroke };
@@ -528,8 +694,14 @@ fn row(ui: &Ui, r: Rect, y: f32, k: &str, v: &str, vcol: Color32, t: &Theme) {
     ui.painter().text(Pos2::new(x, y), Align2::LEFT_CENTER, k, font(12.5), t.text_dim);
 }
 
+/// Search the web for a program's name.
+fn search_url(name: &str) -> String {
+    let q: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    format!("https://duckduckgo.com/?q={q}")
+}
+
 /// Area chart of the last samples; "Collecting history…" until there are enough.
-fn spark(ui: &Ui, r: Rect, top: f32, data: &VecDeque<f32>, max: f32, color: Color32, label: &str, t: &Theme) {
+fn spark(ui: &Ui, r: Rect, top: f32, data: &[f32], max: f32, color: Color32, label: &str, t: &Theme) {
     let p = ui.painter();
     let chart = Rect::from_min_max(Pos2::new(r.left() + 14.0, top), Pos2::new(r.right() - 14.0, r.bottom() - 30.0));
     let step = chart.width() / (HIST - 1) as f32;
@@ -605,7 +777,7 @@ impl App {
         let t = self.theme.clone();
         let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         // as high as the bar they sit on, so they line up with its icons
-        let h = if matches!(self.screen, Screen::Processes | Screen::Home) { HEADER_H } else { self.chrome.0 * 2.0 };
+        let h = if matches!(self.screen, Screen::Processes | Screen::Home | Screen::Startup) { HEADER_H } else { self.chrome.0 * 2.0 };
         for i in 0..3 {
             let rect = Rect::from_min_size(Pos2::new(screen.right() - 46.0 * (3 - i) as f32, screen.top()), Vec2::new(46.0, h));
             let resp = ui.interact(rect, Id::new("caption").with(i), Sense::click());
@@ -642,7 +814,7 @@ impl App {
         }
     }
 
-    /// Top bar shared by both tabs: logo, name and the Processes | Disks switcher, so the tabs never move.
+    /// Top bar shared by both tabs: logo, name and the tab switcher, so the tabs never move.
     pub fn header_bar(&mut self, ui: &mut Ui, screen: Rect) -> Rect {
         let t = self.theme.clone();
         let header = Rect::from_min_size(screen.min, Vec2::new(screen.width(), HEADER_H));
@@ -669,12 +841,19 @@ impl App {
         header
     }
 
-    /// Processes | Disks switcher, centred at `y`.
+    fn tabs_right(&self, screen: Rect) -> f32 {
+        let n = if cfg!(windows) { 3.0 } else { 2.0 };
+        screen.center().x + (TAB_W * n + 6.0 * (n - 1.0)) / 2.0
+    }
+
+    /// Processes | Startup | Disks switcher, centred at `y`.
     pub fn tabs_ui(&mut self, ui: &mut Ui, screen: Rect, y: f32) {
         let t = self.theme.clone();
-        let tabs = [("Processes", Screen::Processes), ("Disks", Screen::Home)];
-        let (w, h, gap) = (104.0, 28.0, 6.0);
-        let x0 = screen.center().x - (w * tabs.len() as f32 + gap * (tabs.len() - 1) as f32) / 2.0;
+        let tabs = [("Processes", Screen::Processes), ("Startup", Screen::Startup), ("Disks", Screen::Home)];
+        // only Windows keeps a list of startup apps we can change
+        let tabs: Vec<_> = tabs.into_iter().filter(|t| cfg!(windows) || t.1 != Screen::Startup).collect();
+        let (w, h, gap) = (TAB_W, 28.0, 6.0);
+        let x0 = 2.0 * screen.center().x - self.tabs_right(screen);
         for (i, (label, target)) in tabs.iter().enumerate() {
             let rect = Rect::from_min_size(Pos2::new(x0 + i as f32 * (w + gap), y), Vec2::new(w, h));
             let active = self.screen == *target;
@@ -689,7 +868,128 @@ impl App {
         }
     }
 
+    /// The right-click menu of a process or app. Returns its frame, and whether to close it.
+    fn proc_menu(&mut self, ui: &mut Ui, screen: Rect, t: &Theme, shadow: &dyn Fn(&Ui, Rect)) -> (Rect, bool) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Do {
+            Details,
+            Open,
+            Reveal,
+            Search,
+            Priorities,
+            Priority(usize),
+            End,
+            Tree,
+        }
+        let Some((pos, end, level)) = self.procs.ctx.clone() else { return (Rect::NOTHING, true) };
+        let targets = self.procs.targets(&end);
+        let app = matches!(end, End::App(_));
+        // an app of Windows itself has no targets, but its other entries still work
+        let first = targets.first().copied().or_else(|| self.procs.rows.iter().find(|r| app && End::App(r.app()) == end));
+        let Some(first) = first.cloned() else { return (Rect::NOTHING, true) };
+        let n = targets.len();
+        let tree = End::Tree(first.pid, first.start);
+        let below = if app { 0 } else { self.procs.targets(&tree).len().saturating_sub(1) };
+        let armed = |e: &End| self.procs.confirm.as_ref().is_some_and(|c| c.0 == *e);
+        let mut items: Vec<(Do, String, Option<Lu>, bool)> = Vec::new();
+        if self.procs.menu == 6 {
+            for (i, name) in crate::priority::LEVELS.iter().enumerate() {
+                items.push((Do::Priority(i), name.to_string(), (level == Some(i)).then_some(Lu::Check), false));
+            }
+        } else {
+            if app {
+                let open = matches!(&end, End::App(k) if self.procs.open.contains(k));
+                items.push((Do::Open, if open { "Hide processes" } else { "Show processes" }.into(), Some(Lu::ListTree), false));
+            } else {
+                items.push((Do::Details, "Details".into(), Some(Lu::Info), false));
+            }
+            if first.exe.is_some() {
+                items.push((Do::Reveal, "Open file location".into(), Some(Lu::Folder), false));
+            }
+            items.push((Do::Search, "Search online".into(), Some(Lu::Search), false));
+            if !app {
+                items.push((Do::Priorities, "Priority…".into(), Some(Lu::Gauge), false));
+            }
+            if n > 0 {
+                let what = if app { format!("End all {n} processes") } else { "End process".into() };
+                items.push((Do::End, if armed(&end) { "Click again to end".into() } else { what }, Some(Lu::X), true));
+            }
+            if below > 0 {
+                let what = format!("End with {below} it started");
+                items.push((Do::Tree, if armed(&tree) { format!("Click again to end {}", below + 1) } else { what }, Some(Lu::X), true));
+            }
+        }
+        let size = Vec2::new(228.0, items.len() as f32 * 32.0 + 8.0);
+        let at = Pos2::new(pos.x.min(screen.right() - size.x - 8.0), pos.y.min(screen.bottom() - size.y - 8.0));
+        let rect = Rect::from_min_size(at, size);
+        shadow(ui, rect);
+        let mut act = None;
+        for (i, (what, label, icon, danger)) in items.iter().enumerate() {
+            let r = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.top() + 4.0 + i as f32 * 32.0), Vec2::new(size.x - 8.0, 32.0));
+            let resp = ui.interact(r, Id::new("proc-menu").with((self.procs.menu, i)), Sense::click());
+            let hot = (*what == Do::End && armed(&end)) || (*what == Do::Tree && armed(&tree));
+            if hot || resp.hovered() {
+                ui.painter().rect_filled(r, cr(6.0), if hot { t.danger } else { t.surface_hi });
+            }
+            let ink = if hot { Color32::WHITE } else if *danger { t.danger } else { t.text };
+            if let Some(icon) = icon {
+                super::lucide::draw(ui.painter(), *icon, Rect::from_center_size(Pos2::new(r.left() + 18.0, r.center().y), Vec2::splat(15.0)), if *danger { ink } else { t.text_dim });
+            }
+            ui.painter().text(Pos2::new(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, label, font(13.5), ink);
+            if resp.clicked() {
+                act = Some(*what);
+            }
+        }
+        // the first click on an "end" entry only arms it
+        let finish = |p: &mut Procs, e: End| {
+            if p.confirm.as_ref().is_some_and(|c| c.0 == e) {
+                p.end(&e);
+                return true;
+            }
+            p.confirm = Some((e, Instant::now()));
+            p.error = None;
+            false
+        };
+        let close = match act {
+            None => false,
+            Some(Do::Priorities) => {
+                self.procs.menu = 6;
+                false
+            }
+            Some(Do::End) => finish(&mut self.procs, end),
+            Some(Do::Tree) => finish(&mut self.procs, tree),
+            Some(Do::Priority(i)) => {
+                self.procs.set_priority(first.pid, first.start, i);
+                true
+            }
+            Some(Do::Details) => {
+                self.procs.details = Some(first.pid);
+                true
+            }
+            Some(Do::Open) => {
+                if let End::App(k) = end {
+                    if !self.procs.open.remove(&k) {
+                        self.procs.open.insert(k);
+                    }
+                }
+                true
+            }
+            // in the demo, the program doesn't exist
+            Some(Do::Reveal | Do::Search) if crate::scan::demo::enabled() => true,
+            Some(Do::Reveal) => {
+                super::app::os_open(&first.exe.unwrap_or_default().to_string_lossy(), true);
+                true
+            }
+            Some(Do::Search) => {
+                super::app::os_open(&search_url(&first.name), false);
+                true
+            }
+        };
+        (rect, close)
+    }
+
     pub fn procs_ui(&mut self, ui: &mut Ui, screen: Rect) {
+        self.procs.grouped = self.settings.group_apps;
         self.procs.tick();
         let t = self.theme.clone();
 
@@ -741,6 +1041,8 @@ impl App {
         let secs = self.procs.interval_ms as f32 / 1000.0;
         let live = if self.procs.paused { "Paused".to_string() } else { format!("Live · {secs}s") };
         let lw = ui.painter().layout_no_wrap(live.clone(), font(12.0), t.text_dim).size().x;
+        // narrow window: only the dot, or it would run into the tabs
+        let (live, lw) = if x - lw - 24.0 < self.tabs_right(screen) { (String::new(), 0.0) } else { (live, lw) };
         let live_r = Rect::from_min_max(Pos2::new(x - lw - 24.0, cy - 14.0), Pos2::new(x - 4.0, cy + 14.0));
         if ui.interact(live_r, Id::new("hdr-live"), Sense::click()).clicked() {
             // click the pill to cycle the refresh interval
@@ -752,7 +1054,7 @@ impl App {
 
         // ---- toolbar
         let tb_y = header.bottom() + (TOOLBAR_H - 32.0) / 2.0;
-        let search = Rect::from_min_size(Pos2::new(screen.left() + PAD, tb_y), Vec2::new((screen.width() - 690.0).clamp(150.0, 260.0), 32.0));
+        let search = Rect::from_min_size(Pos2::new(screen.left() + PAD, tb_y), Vec2::new((screen.width() - 732.0).clamp(128.0, 260.0), 32.0));
         widgets::text_input(ui, search, Id::new("proc-search"), &mut self.procs.search, "Search processes", &t);
         if self.procs.search != self.procs.last_search {
             self.procs.last_search = self.procs.search.clone();
@@ -774,23 +1076,25 @@ impl App {
             widgets::draw_icon(ui.painter(), Icon::Expand, Rect::from_center_size(Pos2::new(r.right() - 14.0, r.center().y), Vec2::splat(12.0)), t.text_dim);
         }
 
+        let gb = Rect::from_min_size(Pos2::new(pp.right() + 10.0, tb_y), Vec2::splat(32.0));
+        let grouped = self.settings.group_apps;
+        if pill(ui, gb, Id::new("group-apps"), "", &t, grouped).on_hover_text(if grouped { "Show every process" } else { "Group by app" }).clicked() {
+            self.settings.group_apps = !grouped;
+            self.settings.save();
+            self.procs.page = 0;
+        }
+        super::lucide::draw(ui.painter(), Lu::ListTree, gb.shrink(8.0), if grouped { t.accent } else { t.text_dim });
+
         // ---- layout of table + cards
         let cards_top = screen.bottom() - CARDS_H - PAD;
         let table_top = header.bottom() + TOOLBAR_H;
         let head_y = table_top;
         let rows_y = head_y + ROW_H;
         let page_size = self.procs.per_page;
-        let visible = self.procs.visible();
-        let total = visible.len();
-        let pages = total.div_ceil(page_size).max(1);
+        let (lines, total) = self.procs.lines();
+        let pages = lines.len().div_ceil(page_size).max(1);
         let page = self.procs.page.min(pages - 1);
-        let page_rows: Vec<((u32, u64), String, String, f32, u64, u64, u64, Option<std::path::PathBuf>)> = visible
-            .iter()
-            .skip(page * page_size)
-            .take(page_size)
-            .map(|r| ((r.pid, r.start), r.name.clone(), r.status.clone(), r.cpu, r.ram, r.virt, r.run, r.exe.clone()))
-            .collect();
-        drop(visible);
+        let page_rows: Vec<Line> = lines.into_iter().skip(page * page_size).take(page_size).collect();
         self.procs.page = page;
 
         // pagination (right side of toolbar)
@@ -829,7 +1133,7 @@ impl App {
         let col_x: Vec<f32> = COLS.iter().scan(screen.left() + PAD, |acc, w| { let x = *acc; *acc += inner_w * w / sum; Some(x) }).collect();
         let col_w = |i: usize| inner_w * COLS[i] / sum;
         ui.painter().rect_filled(Rect::from_min_size(Pos2::new(screen.left(), head_y), Vec2::new(screen.width(), ROW_H)), 0.0, t.surface);
-        let heads = [("Process Name", Some(SortBy::Name)), ("PID", Some(SortBy::Pid)), ("Status", Some(SortBy::Status)), ("CPU %", Some(SortBy::Cpu)), ("RAM", Some(SortBy::Ram)), ("VIRT", Some(SortBy::Virt)), ("Run Time", Some(SortBy::Run)), ("Actions", None)];
+        let heads = [("Process Name", Some(SortBy::Name)), ("PID", Some(SortBy::Pid)), ("Status", Some(SortBy::Status)), ("CPU %", Some(SortBy::Cpu)), ("RAM", Some(SortBy::Ram)), ("VIRT", Some(SortBy::Virt)), ("Disk", Some(SortBy::Disk)), ("Run Time", Some(SortBy::Run)), ("Actions", None)];
         for (i, (label, key)) in heads.iter().enumerate() {
             let rect = Rect::from_min_size(Pos2::new(col_x[i], head_y), Vec2::new(col_w(i), ROW_H));
             let active = *key == Some(self.procs.sort);
@@ -841,7 +1145,11 @@ impl App {
                 ui.painter().add(Shape::convex_polygon(vec![Pos2::new(cx - 4.0, cy - 2.5 * d), Pos2::new(cx + 4.0, cy - 2.5 * d), Pos2::new(cx, cy + 3.0 * d)], ink, Stroke::NONE));
             }
             if let Some(k) = key {
-                if ui.interact(rect, Id::new("sort").with(i), Sense::click()).clicked() {
+                let mut head = ui.interact(rect, Id::new("sort").with(i), Sense::click());
+                if *k == SortBy::Disk {
+                    head = head.on_hover_text(if cfg!(windows) { "Data read and written per second, including reads that Windows serves from memory" } else { "Data read and written per second" });
+                }
+                if head.clicked() {
                     if self.procs.sort == *k {
                         self.procs.desc = !self.procs.desc;
                     } else {
@@ -854,16 +1162,23 @@ impl App {
         ui.painter().line_segment([Pos2::new(screen.left(), rows_y), Pos2::new(screen.right(), rows_y)], Stroke::new(1.0, t.stroke));
 
         // ---- rows
-        let mut do_kill = None;
+        let mut do_kill: Option<End> = None;
+        let mut toggle_app = None;
         let mut toggle_pin = None;
         let ctx = ui.ctx().clone();
         let mut budget = 4u32;
         // an open menu or dialog keeps the table still
-        let blocked = self.procs.menu != 0 || self.procs.details.is_some();
-        self.procs.confirm = self.procs.confirm.filter(|c| c.2.elapsed() < Duration::from_secs(4));
-        let note = match (&self.procs.error, self.procs.confirm) {
+        let blocked = self.procs.menu != 0 || self.procs.details.is_some() || self.procs.graph.is_some();
+        self.procs.confirm = self.procs.confirm.take().filter(|c| c.1.elapsed() < Duration::from_secs(4));
+        let note = match (&self.procs.error, &self.procs.confirm) {
             (Some(e), _) => Some(e.clone()),
-            (None, Some((pid, ..))) => Some(format!("Click the red X again to end process {pid}")),
+            // the menu says it itself
+            (None, Some(_)) if self.procs.menu != 0 => None,
+            (None, Some((End::One(pid, _), _))) => Some(format!("Click the red X again to end process {pid}")),
+            (None, Some((end, _))) => {
+                let v = self.procs.targets(end);
+                Some(format!("Click the red X again to end all {} processes of {}", v.len(), v.first().map_or("this app", |r| &r.name)))
+            }
             _ => None,
         };
         let list = Rect::from_min_max(Pos2::new(screen.left(), rows_y), Pos2::new(screen.right(), cards_top - if note.is_some() { 30.0 } else { 8.0 }));
@@ -872,21 +1187,40 @@ impl App {
         let scroll = if blocked { scroll.scroll_source(egui::containers::scroll_area::ScrollSource::NONE) } else { scroll };
         scroll.show(&mut table, |ui| {
         let (area, _) = ui.allocate_exact_size(Vec2::new(list.width(), page_rows.len() as f32 * ROW_H), Sense::hover());
-        for (n, ((pid, start), name, status, cpu, ram, virt, run, exe)) in page_rows.iter().enumerate() {
+        for (n, Line { row: Row { pid, start, name, status, cpu, ram, virt, disk, run, exe, .. }, kind }) in page_rows.iter().enumerate() {
             let y = area.top() + n as f32 * ROW_H;
             if y > list.bottom() || y + ROW_H < list.top() {
                 continue;
             }
             let row = Rect::from_min_size(Pos2::new(screen.left(), y), Vec2::new(screen.width(), ROW_H));
+            // an app and its oldest process share a pid
+            let is_app = matches!(kind, Kind::Head(..));
+            let end = if is_app { End::App(page_rows[n].row.app()) } else { End::One(*pid, *start) };
+            let clicks = ui.interact(row, Id::new("proc-row").with((*pid, is_app)), Sense::click());
+            if clicks.secondary_clicked() {
+                let level = if is_app || crate::scan::demo::enabled() { None } else { crate::priority::get(*pid) };
+                self.procs.ctx = Some((clicks.interact_pointer_pos().unwrap_or(row.center()), end.clone(), level));
+                self.procs.menu = 5;
+                self.procs.confirm = None;
+            }
+            if is_app && clicks.clicked() {
+                toggle_app = Some(page_rows[n].row.app());
+            }
             let hover = !blocked && ui.rect_contains_pointer(row);
             if hover {
                 ui.painter().rect_filled(row, 0.0, with_alpha(t.surface, 0.7));
             }
             ui.painter().line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, with_alpha(t.stroke, 0.6)));
             let cy = row.center().y;
-            let pinned = self.procs.pinned.contains(pid);
+            let members: Vec<u32> = if let End::App(_) = end { self.procs.targets(&end).iter().map(|r| r.pid).collect() } else { vec![*pid] };
+            let pinned = members.iter().any(|p| self.procs.pinned.contains(p));
             let nf = font(13.0);
-            let icon_r = Rect::from_center_size(Pos2::new(col_x[0] + 16.0, cy), Vec2::splat(20.0));
+            // grouped: room for the arrow, and processes one step further in
+            let indent = match kind { _ if !grouped => 0.0, Kind::Child => 34.0, _ => 14.0 };
+            if let Kind::Head(_, open) = kind {
+                super::lucide::draw(ui.painter(), if *open { Lu::ChevronDown } else { Lu::ChevronRight }, Rect::from_center_size(Pos2::new(col_x[0] + 7.0, cy), Vec2::splat(15.0)), t.text_dim);
+            }
+            let icon_r = Rect::from_center_size(Pos2::new(col_x[0] + 16.0 + indent, cy), Vec2::splat(20.0));
             let tex = exe.as_ref().and_then(|e| self.procs.icon_for(&ctx, e, &mut budget));
             let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
             match (&tex, &self.procs.logo) {
@@ -899,23 +1233,32 @@ impl App {
                 }
                 _ => {}
             }
-            let name_t = widgets::truncate(ui.painter(), name, &nf, col_w(0) - 44.0);
+            let count = if let Kind::Head(n, _) = kind { format!("{n}") } else { String::new() };
+            let count_w = if is_app { ui.painter().layout_no_wrap(count.clone(), font(11.0), t.text).size().x + 12.0 } else { 0.0 };
+            let name_t = widgets::truncate(ui.painter(), name, &nf, col_w(0) - 44.0 - indent - if is_app { count_w + 6.0 } else { 0.0 });
             let sdot = match status.as_str() { "Running" => t.ok, "Sleeping" | "Idle" => t.text_faint, _ => t.warn };
             let cpu_col = if *cpu >= 50.0 { t.danger } else if *cpu >= 20.0 { t.warn } else { t.text };
             let mono = egui::FontId::monospace(12.5);
-            ui.painter().text(Pos2::new(col_x[0] + 34.0, cy), Align2::LEFT_CENTER, name_t, nf, t.text);
-            ui.painter().text(Pos2::new(col_x[1] + 6.0, cy), Align2::LEFT_CENTER, pid.to_string(), mono.clone(), t.text_dim);
+            let name_r = ui.painter().text(Pos2::new(col_x[0] + 34.0 + indent, cy), Align2::LEFT_CENTER, name_t, nf, t.text);
+            if is_app {
+                let b = Rect::from_min_size(Pos2::new(name_r.right() + 6.0, cy - 8.5), Vec2::new(count_w, 17.0));
+                ui.painter().rect_filled(b, cr(8.5), t.surface_hi);
+                ui.painter().text(b.center(), Align2::CENTER_CENTER, count, font(11.0), t.text_dim);
+            } else {
+                ui.painter().text(Pos2::new(col_x[1] + 6.0, cy), Align2::LEFT_CENTER, pid.to_string(), mono.clone(), t.text_dim);
+            }
             ui.painter().circle_filled(Pos2::new(col_x[2] + 9.0, cy), 3.5, sdot);
             ui.painter().text(Pos2::new(col_x[2] + 20.0, cy), Align2::LEFT_CENTER, status, font(13.0), t.text);
             ui.painter().text(Pos2::new(col_x[3] + 6.0, cy), Align2::LEFT_CENTER, format!("{cpu:.1}%"), mono.clone(), cpu_col);
             ui.painter().text(Pos2::new(col_x[4] + 6.0, cy), Align2::LEFT_CENTER, fmt_size(*ram), mono.clone(), t.text);
             ui.painter().text(Pos2::new(col_x[5] + 6.0, cy), Align2::LEFT_CENTER, fmt_size(*virt), mono.clone(), t.text_dim);
-            ui.painter().text(Pos2::new(col_x[6] + 6.0, cy), Align2::LEFT_CENTER, if *start == 0 { "—".into() } else { fmt_run(*run) }, mono, t.text_dim);
+            ui.painter().text(Pos2::new(col_x[6] + 6.0, cy), Align2::LEFT_CENTER, if *disk < 1.0 { "0".into() } else { rate(*disk) }, mono.clone(), if *disk < 1.0 { t.text_faint } else { t.text });
+            ui.painter().text(Pos2::new(col_x[7] + 6.0, cy), Align2::LEFT_CENTER, if *start == 0 { "—".into() } else { fmt_run(*run) }, mono, t.text_dim);
 
             // actions: pin, info, kill (28px bordered buttons, lucide icons)
             let btn = |ui: &mut Ui, i: usize, id: &str, icon: Lu, fill: Option<Color32>, ink: Color32, edge: Color32| -> bool {
-                let r = Rect::from_center_size(Pos2::new(col_x[7] + 18.0 + i as f32 * 36.0, cy), Vec2::splat(28.0));
-                let resp = ui.interact(r, Id::new(id).with(*pid), Sense::click());
+                let r = Rect::from_center_size(Pos2::new(col_x[8] + 18.0 + i as f32 * 36.0, cy), Vec2::splat(28.0));
+                let resp = ui.interact(r, Id::new(id).with((*pid, is_app)), Sense::click());
                 let bg = fill.unwrap_or(if resp.hovered() { t.surface_hi } else { t.surface });
                 ui.painter().rect_filled(r, cr(7.0), bg);
                 ui.painter().rect_stroke(r, cr(7.0), Stroke::new(1.0, edge), StrokeKind::Inside);
@@ -923,30 +1266,39 @@ impl App {
                 resp.clicked()
             };
             if btn(ui, 0, "pin", Lu::Pin, pinned.then(|| with_alpha(t.accent, 0.25)), if pinned { t.accent } else { t.text_dim }, if pinned { t.accent } else { t.stroke }) {
-                toggle_pin = Some(*pid);
+                toggle_pin = Some((members, pinned));
             }
             if btn(ui, 1, "info", Lu::Info, None, t.text_dim, t.stroke) {
                 self.procs.details = Some(*pid);
             }
-            let armed = self.procs.confirm.is_some_and(|c| (c.0, c.1) == (*pid, *start));
-            if btn(ui, 2, "kill", Lu::X, armed.then_some(t.danger), if armed { Color32::WHITE } else { t.danger }, with_alpha(t.danger, 0.7)) {
+            let armed = self.procs.confirm.as_ref().is_some_and(|c| c.0 == end);
+            // Windows itself can't be ended as a whole
+            let allowed = !(is_app && page_rows[n].row.core());
+            if !allowed {
+                btn(ui, 2, "kill", Lu::X, None, t.text_faint, t.stroke);
+            } else if btn(ui, 2, "kill", Lu::X, armed.then_some(t.danger), if armed { Color32::WHITE } else { t.danger }, with_alpha(t.danger, 0.7)) {
                 if armed {
-                    do_kill = Some((*pid, *start));
+                    do_kill = Some(end);
                 } else {
-                    self.procs.confirm = Some((*pid, *start, Instant::now()));
+                    self.procs.confirm = Some((end, Instant::now()));
                     self.procs.error = None;
                 }
             }
         }
         });
-        if let Some(pid) = toggle_pin {
-            match self.procs.pinned.iter().position(|p| *p == pid) {
-                Some(i) => { self.procs.pinned.remove(i); }
-                None => self.procs.pinned.push(pid),
+        if let Some((members, pinned)) = toggle_pin {
+            self.procs.pinned.retain(|p| !members.contains(p));
+            if !pinned {
+                self.procs.pinned.extend(members);
             }
         }
-        if let Some((pid, start)) = do_kill {
-            self.procs.kill(pid, start);
+        if let Some(key) = toggle_app {
+            if !self.procs.open.remove(&key) {
+                self.procs.open.insert(key);
+            }
+        }
+        if let Some(end) = do_kill {
+            self.procs.end(&end);
         }
         if let Some(n) = note {
             ui.painter().text(Pos2::new(screen.left() + PAD, cards_top - 10.0), Align2::LEFT_BOTTOM, n, font(12.0), t.danger);
@@ -956,6 +1308,13 @@ impl App {
         let gap = 12.0;
         let cw = (screen.width() - PAD * 2.0 - gap * 5.0) / 6.0;
         let cr_of = |i: usize| Rect::from_min_size(Pos2::new(screen.left() + PAD + i as f32 * (cw + gap), cards_top), Vec2::new(cw, CARDS_H));
+        // a click opens the card's graph
+        for (i, k) in [(0, 0), (1, 1), (2, 2), (5, 3)] {
+            let resp = ui.interact(cr_of(i), Id::new("card").with(i), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() && (k != 2 || self.procs.gpu.is_some()) {
+                self.procs.graph = Some(k);
+            }
+        }
         let pr = &self.procs;
         let split = |s: String| -> (String, String) { s.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((s.clone(), String::new())) };
         let hist_label = &pr.hist_label("0–100%");
@@ -974,7 +1333,7 @@ impl App {
             ui.painter().rect_filled(Rect::from_min_size(b.min, Vec2::new(b.width() * (c / 100.0).clamp(0.0, 1.0), 4.0)), cr(2.0), load_color(*c, &t));
             ui.painter().text(Pos2::new(b.center().x, r.top() + 135.0), Align2::CENTER_CENTER, i.to_string(), font(10.0), t.text_faint);
         }
-        spark(ui, r, r.top() + 152.0, &pr.cpu_hist, 100.0, t.accent, hist_label, &t);
+        spark(ui, r, r.top() + 152.0, &pr.recent(0), 100.0, t.accent, hist_label, &t);
 
         // Memory
         let r = cr_of(1);
@@ -985,7 +1344,7 @@ impl App {
         let mem_pct = if pr.mem_total > 0 { pr.mem_used as f32 / pr.mem_total as f32 * 100.0 } else { 0.0 };
         row(ui, r, r.top() + 126.0, "Not in use", &fmt_size(pr.mem_total.saturating_sub(pr.mem_used)), t.text, &t);
         row(ui, r, r.top() + 148.0, "Utilization", &format!("{mem_pct:.1}%"), t.text, &t);
-        spark(ui, r, r.top() + 164.0, &pr.mem_hist, 100.0, t.danger, hist_label, &t);
+        spark(ui, r, r.top() + 164.0, &pr.recent(1), 100.0, t.danger, hist_label, &t);
 
         // GPU
         let r = cr_of(2);
@@ -999,11 +1358,11 @@ impl App {
                 if let Some(m) = g.mem_used {
                     ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 124.0), Align2::LEFT_CENTER, match g.mem_total { Some(tot) => format!("{} of {}", fmt_size(m), fmt_size(tot)), None => format!("Memory · {}", fmt_size(m)) }, font(12.5), t.text_dim);
                 }
-                spark(ui, r, r.top() + 164.0, &pr.gpu_hist, 100.0, t.ok, hist_label, &t);
+                spark(ui, r, r.top() + 164.0, &pr.recent(2), 100.0, t.ok, hist_label, &t);
             }
             None => {
                 big(ui, Pos2::new(r.left() + 14.0, r.top() + 56.0), "—", "", 30.0, &t);
-                ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, "No NVIDIA GPU data", font(12.5), t.text_dim);
+                ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, "No GPU data", font(12.5), t.text_dim);
             }
         }
 
@@ -1041,8 +1400,9 @@ impl App {
         big(ui, Pos2::new(r.left() + 14.0, r.top() + 56.0), &v, &format!("{u}/s"), 30.0, &t);
         ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, "↓ Received", font(12.5), t.text_dim);
         row(ui, r, r.top() + 126.0, "↑ Sent", &rate(pr.net_tx), t.text, &t);
-        let nmax = (pr.net_hist.iter().cloned().fold(0.0_f32, f32::max) * 1.2).max(1024.0);
-        spark(ui, r, r.top() + 150.0, &pr.net_hist, nmax, t.accent, &pr.hist_label("auto"), &t);
+        let net = pr.recent(3);
+        let nmax = (net.iter().cloned().fold(0.0_f32, f32::max) * 1.2).max(1024.0);
+        spark(ui, r, r.top() + 150.0, &net, nmax, t.accent, &pr.hist_label("auto"), &t);
 
         // ---- header popovers (drawn last so they sit on top)
         if self.procs.menu != 0 {
@@ -1123,6 +1483,8 @@ impl App {
                     }
                     close = true;
                 }
+            } else if self.procs.menu >= 5 {
+                (rect, close) = self.proc_menu(ui, screen, &t, &shadow);
             } else if self.procs.menu >= 3 {
                 // select-style dropdowns: rows per page (3) and status filter (4)
                 let (anchor, labels, cur): (Rect, Vec<String>, usize) = if self.procs.menu == 3 {
@@ -1189,8 +1551,12 @@ impl App {
             let outside = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| ![rect, theme_r, more_r, sp, pp].iter().any(|r| r.contains(p))));
             if close || outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.procs.menu = 0;
+                self.procs.ctx = None;
+                self.procs.confirm = None;
             }
         }
+
+        self.graph_ui(ui, screen);
 
         // ---- process details dialog (the info button)
         if let Some(pid) = self.procs.details {
@@ -1206,6 +1572,7 @@ impl App {
                     ("CPU", format!("{:.1}%", r.cpu)),
                     ("Memory (RAM)", fmt_size(r.ram)),
                     ("Virtual memory", fmt_size(r.virt)),
+                    ("Disk", rate(r.disk)),
                     ("Run time", if r.start == 0 { "—".into() } else { fmt_run(r.run) }),
                     ("Executable", r.exe.as_ref().map_or("Not available".into(), |e| e.display().to_string())),
                     ("Command", if r.cmd.is_empty() { "Not available".into() } else { r.cmd.clone() }),
@@ -1273,11 +1640,85 @@ impl App {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn row(pid: u32, ppid: u32, start: u64, name: &str) -> Row {
+        let exe = Some(format!("/apps/{name}").into());
+        Row { pid, name: name.into(), status: "Running".into(), cpu: 1.0, ram: 10, virt: 10, disk: 5.0, run: 0, exe, cmd: String::new(), ppid: Some(ppid), start }
+    }
+
+    #[test]
+    fn apps_and_what_they_started() {
+        let mut p = Procs { grouped: true, ..Default::default() };
+        p.rows = vec![
+            row(100, 50, 10, "browser"),
+            row(101, 100, 11, "browser"),
+            row(102, 101, 12, "helper"),
+            // older than its "parent": that pid was someone else's then
+            row(103, 100, 5, "editor"),
+            row(50, 1, 1, "explorer.exe"),
+        ];
+        let (lines, total) = p.lines();
+        assert_eq!((lines.len(), total), (4, 5));
+        let app = lines.iter().find(|l| l.kind == Kind::Head(2, false)).unwrap();
+        assert_eq!((app.row.pid, app.row.cpu, app.row.ram, app.row.disk), (100, 2.0, 20, 10.0));
+        let key = app.row.app();
+        p.open.insert(key.clone());
+        assert_eq!(p.lines().0.len(), 6);
+        p.grouped = false;
+        assert_eq!(p.lines().0.len(), 5);
+
+        let pids = |e: End| p.targets(&e).iter().map(|r| r.pid).collect::<Vec<_>>();
+        assert_eq!(pids(End::App(key)), [100, 101]);
+        assert_eq!(pids(End::Tree(100, 10)), [100, 101, 102]);
+        assert_eq!(pids(End::One(100, 9)), [0u32; 0], "a later process with the same pid");
+        // the desktop: alone, but never with all it started
+        assert_eq!(pids(End::One(50, 1)), [50]);
+        assert_eq!(pids(End::Tree(50, 1)), [0u32; 0]);
+    }
+
+    /// Really ends processes: a shell started here, and what it started.
+    #[test]
+    fn ends_a_process_with_its_children() {
+        #[cfg(windows)]
+        let mut shell = std::process::Command::new("cmd").args(["/c", "ping -n 60 127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        #[cfg(unix)]
+        let mut shell = std::process::Command::new("sh").args(["-c", "sleep 60; true"]).spawn().unwrap();
+        let mut p = Procs::default();
+        let mut found = Vec::new();
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(300));
+            p.at = Instant::now() - Duration::from_secs(10);
+            p.tick();
+            if let Some(r) = p.rows.iter().find(|r| r.pid == shell.id()) {
+                found = p.targets(&End::Tree(r.pid, r.start)).iter().map(|r| (r.pid, r.start)).collect();
+                if found.len() > 1 {
+                    break;
+                }
+            }
+        }
+        assert!(found.len() > 1, "{found:?}");
+        p.end(&End::Tree(found[0].0, found[0].1));
+        let status = shell.wait().unwrap();
+        assert!(!status.success());
+        assert_eq!(p.error, None);
+        std::thread::sleep(Duration::from_millis(300));
+        for (pid, start) in found {
+            assert!(p.same(pid, start).is_none_or(|x| x.status() == sysinfo::ProcessStatus::Zombie), "{pid} still runs");
+        }
+    }
+
+    #[test]
+    fn search_address() {
+        assert_eq!(search_url("a b&c.exe"), "https://duckduckgo.com/?q=a%20b%26c.exe");
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_list_covers_protected_processes() {
-        let all = super::nt_processes();
+        let all = nt_processes();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let me = all[&std::process::id()];
         assert!(me.ram > 0 && me.private > 0 && now - me.start < 3600, "{} {}", me.start, now);
