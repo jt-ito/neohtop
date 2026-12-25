@@ -276,3 +276,9 @@ html[data-companion] body {
 html[data-companion] body {
   overflow: hidden;
 }
+
+/* Native select popups ignore the transparent trigger background and fall back to white. */
+select option {
+  background-color: var(--popover);
+  color: var(--popover-foreground);
+}

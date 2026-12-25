@@ -303,17 +303,6 @@
     <TitleBar {isFrozen} onPause={processStore.setIsFrozen} />
     <main>
       <AnalyticsNotice />
-      {#if systemStats}
-        <StatsBar
-          {systemStats}
-          {gpus}
-          capturedAt={$processStore.capturedAt}
-          history={resourceHistory}
-          {isFrozen}
-          unavailable={!!error}
-        />
-      {/if}
-
       <ToolBar
         bind:searchTerm={$processStore.searchTerm}
         totalProcesses={processes.length}
@@ -367,6 +356,16 @@
             ? "process"
             : "processes"}
       />
+      {#if systemStats}
+        <StatsBar
+          {systemStats}
+          {gpus}
+          capturedAt={$processStore.capturedAt}
+          history={resourceHistory}
+          {isFrozen}
+          unavailable={!!error}
+        />
+      {/if}
     </main>
   </div>
 {/if}

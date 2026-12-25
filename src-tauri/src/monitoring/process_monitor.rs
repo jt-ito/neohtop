@@ -72,6 +72,13 @@ impl ProcessMonitor {
 
     /// Collects raw process data from the system
     fn collect_process_data(&self, sys: &sysinfo::System, current_time: u64) -> Vec<ProcessData> {
+        // sysinfo reports 100% per core, so a busy process can read >100%.
+        // Windows Task Manager normalizes to total CPU capacity; match it there.
+        let cpu_scale = if cfg!(windows) {
+            sys.cpus().len().max(1) as f32
+        } else {
+            1.0
+        };
         sys.processes()
             .iter()
             .map(|(pid, process)| {
@@ -81,7 +88,7 @@ impl ProcessMonitor {
                     name: process.name().to_string_lossy().into_owned(),
                     cmd: os_string_vec_to_string_vec(&process.cmd()),
                     user_id: process.user_id().map(|uid| uid.to_string()),
-                    cpu_usage: process.cpu_usage(),
+                    cpu_usage: process.cpu_usage() / cpu_scale,
                     memory: process.memory(),
                     status: process.status(),
                     ppid: process.parent().map(|p| p.as_u32()),
