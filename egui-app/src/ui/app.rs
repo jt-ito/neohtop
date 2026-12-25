@@ -439,6 +439,7 @@ pub fn install_fonts(ctx: &egui::Context, lang: &str, all_scripts: bool) {
     let mut fallback: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     // after egui's defaults: they cover Cyrillic/Greek with proper metrics,
     // the system fonts then fill in CJK, Arabic, Indic scripts and Thai
+    fonts.families.entry(FontFamily::Monospace).or_default().extend(script_names.iter().cloned());
     fallback.extend(script_names);
     let mut prop = vec!["inter".to_string()];
     prop.extend(fallback.iter().cloned());
@@ -616,11 +617,12 @@ impl App {
         self.settings.save();
     }
 
-    /// File and volume names can be in any script: loads fonts for the ones
+    /// File, volume and process names can be in any script: loads fonts for the ones
     /// they use, else e.g. Chinese folder names show as boxes in English.
     fn fonts_for_names(&mut self, ctx: &egui::Context) {
         use crate::i18n::scripts_of;
         let mut scripts = self.volumes.iter().fold(0, |bits, v| bits | scripts_of(&v.name));
+        scripts |= self.procs.name_scripts | self.dupes.as_ref().map_or(0, |d| d.name_scripts);
         for s in self.sessions.iter_mut() {
             let t = s.tree.read().unwrap();
             // nodes are only ever appended: each name is checked once
@@ -690,6 +692,17 @@ impl App {
         self.modal_opened = Instant::now();
     }
 
+    /// Watches from the start: what changes during a long scan, behind it,
+    /// is applied once it is done.
+    fn new_session(&self, target: Target) -> Session {
+        let mut s = Session::new(target);
+        if self.settings.watch_fs && s.source().is_local() {
+            let root = s.tree.read().unwrap().root_path.clone();
+            s.watch = FsWatch::new(std::path::Path::new(&root));
+        }
+        s
+    }
+
     pub fn start_session(&mut self, target: Target) {
         // on the duplicates screen, what is picked becomes a place to compare
         if self.screen == Screen::Dupes {
@@ -704,10 +717,11 @@ impl App {
                 self.screen = Screen::Session(i);
                 return;
             }
-            self.sessions[i] = Session::new(target);
+            self.sessions[i] = self.new_session(target);
             self.screen = Screen::Session(i);
         } else {
-            self.sessions.push(Session::new(target));
+            let s = self.new_session(target);
+            self.sessions.push(s);
             self.screen = Screen::Session(self.sessions.len() - 1);
         }
         self.sfx(Sfx::Blip);
@@ -747,7 +761,6 @@ impl App {
         let mut sounds: Vec<Sfx> = Vec::new();
         let mut toasts: Vec<(String, Color32)> = Vec::new();
         let mut auth_needed: Option<(String, String)> = None;
-        let watch_enabled = self.settings.watch_fs;
         for s in self.sessions.iter_mut() {
             // scan finished?
             if !s.was_done && s.progress.is_done() {
@@ -762,14 +775,10 @@ impl App {
                 } else {
                     // A finished scan speaks for itself: no toast, just the (optional) sound.
                     sounds.push(Sfx::Success);
-                    if watch_enabled && s.source().is_local() {
-                        let root = s.tree.read().unwrap().root_path.clone();
-                        s.watch = FsWatch::new(std::path::Path::new(&root));
-                    }
                 }
             }
             // filesystem events
-            if let Some(w) = &s.watch {
+            if let Some(w) = s.watch.as_ref().filter(|_| s.was_done) {
                 let root = s.tree.read().unwrap().root_path.clone();
                 let mut got = false;
                 let first = s.pending.is_empty();

@@ -844,7 +844,7 @@ impl App {
             .filter(|n| t.is_alive(**n))
             .map(|n| {
                 let path = t.path(*n);
-                let verdict = if is_rclone { crate::safety::Verdict::Ok } else { rules.check(&path) };
+                let verdict = if is_rclone { crate::safety::Verdict::Ok } else if t.source.is_local() { rules.check_local(&path) } else { rules.check(&path) };
                 DeleteItem { node: *n, name: node_label(&t, *n), size: t.get(*n).size, path, verdict }
             })
             .collect();

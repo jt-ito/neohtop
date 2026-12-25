@@ -165,7 +165,8 @@ fn run(items: &[Item], mode: &Mode, source: &Source, root: &str, p: &DeleteProgr
         p.set_current(&item.path);
         // Re-check right before acting: the rules are the last line of defence.
         if !matches!(source, Source::Rclone { .. }) {
-            if let Verdict::Forbidden(why) = rules.check(&item.path) {
+            let verdict = if source.is_local() { rules.check_local(&item.path) } else { rules.check(&item.path) };
+            if let Verdict::Forbidden(why) = verdict {
                 p.err(format!("{}: refused, {why}", item.path));
                 continue;
             }

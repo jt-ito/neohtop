@@ -25,6 +25,13 @@ impl Media {
         matches!(self, Media::Photo | Media::Raw | Media::Video)
     }
 
+    /// Any edit changes bytes all over such a file, so sampling it is enough.
+    /// Not so for uncompressed pictures: a retouched spot changes only there.
+    pub fn changes_throughout(name: &str) -> bool {
+        let n = name.to_ascii_lowercase();
+        Media::of(name).is_visual() && ![".tif", ".tiff", ".bmp"].iter().any(|e| n.ends_with(e))
+    }
+
     /// What a file is, from its extension.
     pub fn of(name: &str) -> Media {
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();

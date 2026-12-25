@@ -5,9 +5,9 @@
 //! buckets by size: only files sharing a size can be identical, so most are
 //! never read. As soon as a bucket holds two files they get a quick
 //! fingerprint (first and last 64 KiB), and files whose quick fingerprints
-//! match get a sampled one (spots spread over the whole file, at most about
-//! 2 MiB read; small files are read whole), or, in exact mode, a full one
-//! over every byte. Files with the same fingerprint are duplicates,
+//! match get a full one over every byte. Photos and videos get a sampled one
+//! instead (spots spread over the whole file, at most about 2 MiB read; small
+//! files are read whole), unless in exact mode. Files with the same fingerprint are duplicates,
 //! published while the rest is still being compared. Names play no part:
 //! copies are often renamed, and different photos often share a name.
 //!
@@ -431,7 +431,10 @@ fn coordinate(inner: Arc<Inner>, specs: Vec<Spec>, opts: Options) {
                     e.pending &= !bit(kind);
                     match result {
                         Ok(h) => {
-                            if e.local() && e.ino != 0 {
+                            // times are in seconds: a file just written may change
+                            // again without its time showing it
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+                            if e.local() && e.ino != 0 && e.mtime < now - 2 {
                                 st.cache.put(e.dev, e.ino, e.size, e.mtime, kind, &h);
                             }
                             e.hashes[slot(kind)] = Some(h);
@@ -561,9 +564,14 @@ impl State {
                 by_partial.entry(h).or_default().push(m);
             }
         }
-        let alike: Vec<usize> = by_partial.into_values().filter(|v| v.len() > 1).flatten().collect();
-        for m in alike {
-            self.need(m, self.confirm, prio);
+        let mut alike: Vec<(usize, Kind)> = Vec::new();
+        for v in by_partial.into_values().filter(|v| v.len() > 1) {
+            let sample = v.iter().all(|m| super::Media::changes_throughout(&self.entries[*m].path));
+            let kind = if sample { self.confirm } else { Kind::Full };
+            alike.extend(v.into_iter().map(|m| (m, kind)));
+        }
+        for (m, kind) in alike {
+            self.need(m, kind, prio);
         }
     }
 
@@ -1086,6 +1094,25 @@ mod tests {
         // nothing new since
         assert!(f.changes_since(&mut seen).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sampling misses a small change inside a disk image or a database.
+    #[test]
+    fn reads_all_of_what_can_change_in_one_spot() {
+        let dir = std::env::temp_dir().join(format!("sqd-spot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut data = vec![3u8; 9 << 20];
+        std::fs::write(dir.join("a.vhdx"), &data).unwrap();
+        std::fs::write(dir.join("copy.mp4"), &data).unwrap();
+        data[1 << 20] ^= 1;
+        std::fs::write(dir.join("b.vhdx"), &data).unwrap();
+        let f = Finder::start(vec![Spec::Local(dir.clone())], Options { min_size: 1000, exact: false });
+        wait(&f);
+        let groups: Vec<FoundGroup> = f.changes_since(&mut 0).unwrap().into_iter().flat_map(|(_, g)| g).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].files.len(), 2);
+        assert!(groups[0].files.iter().all(|f| !f.path.ends_with("b.vhdx")));
     }
 
     #[test]

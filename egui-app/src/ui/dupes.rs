@@ -84,6 +84,8 @@ pub struct DupesUi {
     pub stale: bool,
     /// Compare every byte of big files rather than samples.
     pub exact: bool,
+    /// Scripts met in names (see [`crate::i18n::scripts_of`]).
+    pub name_scripts: u32,
     /// Rule being typed, and whether its field still needs the focus.
     pub rule_draft: Option<String>,
     pub draft_focus: bool,
@@ -146,6 +148,7 @@ impl DupesUi {
             run: Run::Idle,
             stale: false,
             exact: false,
+            name_scripts: 0,
             rule_draft: None,
             draft_focus: false,
             add_menu: None,
@@ -263,6 +266,9 @@ impl DupesUi {
     fn merge(&mut self, changes: Vec<(u64, Vec<FoundGroup>)>) {
         if changes.is_empty() {
             return;
+        }
+        for x in changes.iter().flat_map(|(_, g)| g).flat_map(|g| &g.files) {
+            self.name_scripts |= crate::i18n::scripts_of(&x.path);
         }
         let sizes: HashSet<u64> = changes.iter().map(|(s, _)| *s).collect();
         let (old, keep): (Vec<Group>, Vec<Group>) = std::mem::take(&mut self.groups).into_iter().partition(|g| sizes.contains(&g.size));

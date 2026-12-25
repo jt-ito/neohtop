@@ -90,8 +90,8 @@ fn run(batches: &[Batch], permanent: bool, p: &Progress) {
             continue;
         }
         for t in &b.remove {
-            let rules = if t.at == Location::Local { &local_rules } else { &remote_rules };
-            let res = if rules.check(&t.path).is_forbidden() {
+            let verdict = if t.at == Location::Local { local_rules.check_local(&t.path) } else { remote_rules.check(&t.path) };
+            let res = if verdict.is_forbidden() {
                 Err("protected system location".to_string())
             } else if t.at == Location::Local && !unchanged(&t.path, b.size, t.mtime) {
                 Err("changed since the comparison, left alone".to_string())

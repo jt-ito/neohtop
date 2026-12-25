@@ -45,7 +45,15 @@ fn norm(p: &str, os: Os) -> String {
         s.pop();
     }
     if os == Os::Windows {
-        s = s.strip_prefix("//?/").unwrap_or(&s).to_lowercase();
+        s = s.to_lowercase();
+        if let Some(rest) = s.strip_prefix("//?/").or_else(|| s.strip_prefix("//./")) {
+            s = rest.strip_prefix("unc/").map(|r| format!("//{r}")).unwrap_or_else(|| rest.to_string());
+        }
+        // a whole drive shared for administration: \\pc\c$ is its C:\
+        let share = s.strip_prefix("//").and_then(|r| r.split_once('/')).map(|(_, r)| r.to_string());
+        if let Some(d) = share.filter(|r| r.as_bytes().get(1) == Some(&b'$') && r.as_bytes()[0].is_ascii_alphabetic() && matches!(r.as_bytes().get(2), None | Some(b'/'))) {
+            s = d.replacen('$', ":", 1);
+        }
         // Windows ignores dots and spaces at the end of a name
         s = s.split('/').map(|c| if c.trim_matches('.').is_empty() { c } else { c.trim_end_matches(['.', ' ']) }).collect::<Vec<_>>().join("/");
         if s.len() == 2 && s.ends_with(':') {
@@ -168,6 +176,26 @@ impl Rules {
         r
     }
 
+    /// [`Rules::check`] for a path on this computer: also judges the place it
+    /// really leads to, through links, `..` or short names (`PROGRA~1`).
+    /// The item itself may be a link: removing that leaves its target alone.
+    pub fn check_local(&self, path: &str) -> Verdict {
+        let said = self.check(path);
+        let p = std::path::Path::new(path);
+        let link = std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        let real = match (p.parent(), p.file_name()) {
+            (Some(dir), Some(name)) if link => std::fs::canonicalize(dir).map(|d| d.join(name)),
+            _ => std::fs::canonicalize(p),
+        };
+        match real {
+            Ok(r) if !said.is_forbidden() => match self.check(&r.to_string_lossy()) {
+                Verdict::Ok => said,
+                real => real,
+            },
+            _ => said,
+        }
+    }
+
     pub fn check(&self, path: &str) -> Verdict {
         let p = norm(path, self.os);
         // Windows can be installed on any drive: judge D:\Windows like C:\Windows too
@@ -261,5 +289,27 @@ mod tests {
             assert_eq!(r.check(p), Verdict::Ok, "{p}");
         }
         assert!(matches!(r.check("D:\\Program Files\\Foo"), Verdict::Caution(_)));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn other_ways_to_a_protected_folder() {
+        let r = Rules::current();
+        for p in ["\\\\localhost\\C$\\Windows", "\\\\?\\UNC\\localhost\\C$\\Windows\\System32", "\\\\.\\C:\\Windows", "\\\\nas\\d$"] {
+            assert!(r.check(p).is_forbidden(), "{p}");
+        }
+        assert_eq!(r.check("\\\\nas\\d$\\stuff"), Verdict::Ok);
+        let base = std::env::temp_dir().join(format!("sqd-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let link = base.join("link");
+        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg("C:\\Windows").output().unwrap().status.success();
+        assert!(ok);
+        let inside = r.check_local(&link.join("System32").to_string_lossy());
+        let itself = r.check_local(&link.to_string_lossy());
+        std::fs::remove_dir(&link).unwrap(); // the link only
+        std::fs::remove_dir(&base).unwrap();
+        assert!(inside.is_forbidden());
+        assert!(!itself.is_forbidden());
+        assert!(r.check_local("C:/Users/Public/../../Windows").is_forbidden());
     }
 }

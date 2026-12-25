@@ -90,6 +90,9 @@ pub struct Procs {
     copied: Option<(u32, Instant)>,
     pub theme_q: String,
     pub error: Option<String>,
+    /// Scripts met in names (see [`crate::i18n::scripts_of`]). Only grows:
+    /// processes come and go, and fonts shouldn't be reloaded each time.
+    pub name_scripts: u32,
     logo: Option<egui::TextureHandle>,
     icons: std::collections::HashMap<std::path::PathBuf, Option<egui::TextureHandle>>,
     /// Processes Windows won't let us open, as of the last refresh.
@@ -187,6 +190,7 @@ impl Default for Procs {
             copied: None,
             theme_q: String::new(),
             error: None,
+            name_scripts: 0,
             logo: None,
             icons: Default::default(),
             #[cfg(windows)]
@@ -313,6 +317,7 @@ impl Procs {
                 start: p.start_time(),
             })
             .collect();
+        self.name_scripts = self.rows.iter().fold(self.name_scripts, |bits, r| bits | crate::i18n::scripts_of(&r.name) | crate::i18n::scripts_of(&r.cmd));
         #[cfg(windows)]
         self.fill_protected();
     }
@@ -724,7 +729,7 @@ impl App {
         if nav(ui, "»", p + 1 < pages, "pg-next", &mut x) {
             self.procs.page += 1;
         }
-        let label = format!("Page {} of {}  ({} processes)", p + 1, pages, total);
+        let label = format!("Page {} of {}  ({} {})", p + 1, pages, total, if total == 1 { "process" } else { "processes" });
         ui.painter().text(Pos2::new(x - 4.0, tb_y + 16.0), Align2::RIGHT_CENTER, &label, font(12.5), t.text_dim);
         x -= ui.painter().layout_no_wrap(label, font(12.5), t.text).size().x + 12.0;
         if nav(ui, "«", p > 0, "pg-prev", &mut x) {
