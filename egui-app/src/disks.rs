@@ -37,8 +37,8 @@ pub fn list() -> Vec<Volume> {
                 total,
                 available,
                 removable,
-                fs: "apfs".into(),
-                is_boot: mount == "/",
+                fs: if cfg!(windows) { "ntfs" } else { "apfs" }.into(),
+                is_boot: mount == "/" || mount == "C:\\",
             })
             .collect();
     }

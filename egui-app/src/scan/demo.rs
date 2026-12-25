@@ -1,4 +1,4 @@
-//! `MARKETING_DEMO=1`: realistic but entirely fake disks and folders, used to
+//! `MARKETING_DEMO=1`: realistic but entirely fake disks, folders and processes, used to
 //! record screenshots and GIFs without showing anyone's real files.
 //! Nothing here touches the filesystem.
 
@@ -26,6 +26,13 @@ fn startup_files() -> u64 {
 
 /// Fake volumes: (name, mount, total, available, removable).
 pub fn volumes() -> Vec<(&'static str, &'static str, u64, u64, bool)> {
+    if cfg!(windows) {
+        return vec![
+            ("Windows", "C:\\", 1_000_000_000_000, 388_000_000_000, false),
+            ("Photo Archive", "D:\\", 2_000_398_934_016, 1_214_000_000_000, false),
+            ("Backups", "E:\\", 4_000_787_030_016, 2_950_000_000_000, true),
+        ];
+    }
     vec![
         ("Macintosh HD", "/", STARTUP_TOTAL, STARTUP_TOTAL - startup_files() - HIDDEN, false),
         ("Photo Archive", "/Volumes/Photo Archive", 2_000_398_934_016, 1_214_000_000_000, true),

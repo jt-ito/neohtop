@@ -304,14 +304,14 @@ pub mod mock {
     pub fn places() -> Vec<Place> {
         vec![
             Place { kind: PlaceKind::Folder, label: "Pictures".into(), path: "~/Pictures".into(), spec: None },
-            Place { kind: PlaceKind::Disk, label: "T7 Shield".into(), path: "/Volumes/T7 Shield".into(), spec: None },
+            Place { kind: PlaceKind::Disk, label: "Photo Drive".into(), path: "E:/".into(), spec: None },
             Place { kind: PlaceKind::Server, label: "nas.local".into(), path: "nas.local:/volume1".into(), spec: None },
         ]
     }
 
     pub fn rules() -> Vec<Rule> {
         vec![
-            Rule { pattern: "~/Pictures/Photos Library.photoslibrary/**".into(), on: true },
+            Rule { pattern: "~/Pictures/Favorites/**".into(), on: true },
             Rule { pattern: "**/Archive/**".into(), on: true },
             Rule { pattern: "nas.local:/volume1/backup".into(), on: false },
         ]
@@ -320,15 +320,15 @@ pub mod mock {
     /// Folders where copies end up, per place.
     const DIRS: &[(usize, &str)] = &[
         (0, "~/Pictures/Imports/2024-06-12"),
-        (0, "~/Pictures/Photos Library.photoslibrary/originals/A"),
-        (0, "~/Pictures/Da sistemare"),
+        (0, "~/Pictures/Favorites"),
+        (0, "~/Pictures/To sort"),
         (0, "~/Pictures/Export/Instagram"),
-        (1, "/Volumes/T7 Shield/Archive/2024/Giugno"),
-        (1, "/Volumes/T7 Shield/Progetti/Brand Shoot/footage"),
-        (1, "/Volumes/T7 Shield/Progetti/Brand Shoot copy/footage"),
-        (1, "/Volumes/T7 Shield/Import SD/DCIM/100MSDCF"),
+        (1, "E:/Archive/2024/June"),
+        (1, "E:/Projects/Brand Shoot/footage"),
+        (1, "E:/Projects/Brand Shoot copy/footage"),
+        (1, "E:/Import SD/DCIM/100MSDCF"),
         (2, "nas.local:/volume1/photos/2024/06"),
-        (2, "nas.local:/volume1/backup/macbook/Pictures"),
+        (2, "nas.local:/volume1/backup/laptop/Pictures"),
     ];
 
     struct Kind {

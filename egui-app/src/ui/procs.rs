@@ -93,6 +93,7 @@ pub struct Procs {
     /// Scripts met in names (see [`crate::i18n::scripts_of`]). Only grows:
     /// processes come and go, and fonts shouldn't be reloaded each time.
     pub name_scripts: u32,
+    demo_step: u64,
     logo: Option<egui::TextureHandle>,
     icons: std::collections::HashMap<std::path::PathBuf, Option<egui::TextureHandle>>,
     /// Processes Windows won't let us open, as of the last refresh.
@@ -191,6 +192,7 @@ impl Default for Procs {
             theme_q: String::new(),
             error: None,
             name_scripts: 0,
+            demo_step: 0,
             logo: None,
             icons: Default::default(),
             #[cfg(windows)]
@@ -267,6 +269,9 @@ impl Procs {
             return;
         }
         self.at = Instant::now();
+        if crate::scan::demo::enabled() {
+            return self.demo_tick();
+        }
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         self.sys.refresh_processes_specifics(
@@ -322,6 +327,81 @@ impl Procs {
         self.fill_protected();
     }
 
+    /// `MARKETING_DEMO`: an invented computer, nothing read from this one.
+    fn demo_tick(&mut self) {
+        const MB: u64 = 1_000_000;
+        // name, processor %, memory in MB, minutes running, arguments
+        const APPS: &[(&str, f32, u64, u64, &str)] = &[
+            ("Aurora Render", 18.4, 4120, 47, "--scene demo-scene.blend --samples 256"),
+            ("Pixel Forge", 9.7, 2310, 132, "holiday-poster.pxf"),
+            ("Comet Browser", 6.2, 1480, 205, "--profile demo"),
+            ("Comet Browser", 3.1, 742, 205, "--type=tab"),
+            ("Nebula Code", 2.8, 965, 188, "hello-world"),
+            ("rust-builder", 2.4, 612, 3, "build --release"),
+            ("Tempo Music", 1.3, 388, 96, "--playlist focus"),
+            ("Comet Browser", 0.9, 516, 61, "--type=tab"),
+            ("Orbit Chat", 0.7, 431, 240, ""),
+            ("Nimbus Sync", 0.5, 164, 312, "--watch"),
+            ("demo-server", 0.4, 128, 74, "--port 3000"),
+            ("Notes", 0.3, 141, 158, "todo.txt"),
+            ("Lantern Mail", 0.2, 287, 240, ""),
+            ("window-manager", 0.8, 118, 312, ""),
+            ("audio-service", 0.2, 36, 312, ""),
+            ("Paperplane", 0.1, 97, 22, ""),
+            ("search-indexer", 0.1, 74, 312, ""),
+            ("print-service", 0.0, 14, 312, ""),
+            ("clock-widget", 0.0, 22, 312, ""),
+            ("update-checker", 0.0, 19, 312, ""),
+            ("Photo Viewer", 0.0, 203, 9, "sunset.jpg"),
+            ("Terminal", 0.0, 58, 74, ""),
+            ("backup-agent", 0.0, 44, 312, "--daily"),
+            ("font-service", 0.0, 12, 312, ""),
+            ("Calculator", 0.0, 31, 5, ""),
+            ("network-helper", 0.0, 17, 312, ""),
+        ];
+        // a smooth, repeatable wobble around 0
+        let wave = |k: f32, step: f32| ((step * 0.37 + k * 1.9).sin() + (step * 0.91 + k * 0.7).sin() * 0.6) / 1.6;
+        let first = self.cpu_hist.is_empty();
+        for _ in 0..if first { HIST } else { 1 } {
+            self.demo_step += 1;
+            let s = self.demo_step as f32;
+            self.cpu_total = 48.0 + 14.0 * wave(0.0, s);
+            self.mem_used = (17_400 * MB as i64 + (500.0 * wave(1.0, s * 0.3)) as i64 * MB as i64) as u64;
+            self.net_rx = (2.4 + 1.9 * wave(3.0, s) as f64) * MB as f64;
+            self.net_tx = (0.42 + 0.3 * wave(4.0, s) as f64) * MB as f64;
+            let gpu = 63.0 + 17.0 * wave(2.0, s);
+            self.gpu = Some(crate::gpu::GpuDevice { name: "Demo Graphics".into(), utilization: Some(gpu), mem_used: Some(6_800 * MB), mem_total: Some(12_000 * MB) });
+            self.mem_total = 32_000 * MB;
+            push(&mut self.cpu_hist, self.cpu_total);
+            push(&mut self.mem_hist, self.mem_used as f32 / self.mem_total as f32 * 100.0);
+            push(&mut self.gpu_hist, gpu);
+            push(&mut self.net_hist, self.net_rx as f32);
+        }
+        let s = self.demo_step as f32;
+        self.cores = (0..8).map(|k| (self.cpu_total + 30.0 * wave(k as f32 + 5.0, s)).clamp(2.0, 100.0)).collect();
+        (self.disk_total, self.disk_used) = (1_000_000 * MB, 612_000 * MB);
+        self.rows = APPS
+            .iter()
+            .enumerate()
+            .map(|(k, &(name, cpu, ram, minutes, args))| {
+                let exe = format!("C:\\Demo\\{name}\\{name}.exe");
+                Row {
+                    pid: 1200 + k as u32 * 268,
+                    name: name.into(),
+                    status: "Running".into(),
+                    cpu: cpu * (1.0 + 0.15 * wave(k as f32, s)),
+                    ram: ram * MB,
+                    virt: ram * MB * 13 / 10,
+                    run: minutes * 60 + self.demo_step * self.interval_ms / 1000,
+                    cmd: format!("\"{exe}\" {args}"),
+                    exe: Some(exe.into()),
+                    ppid: Some(4),
+                    start: 1,
+                }
+            })
+            .collect();
+    }
+
     /// Services and system processes can't be opened without administrator
     /// rights, and come back empty: Windows' own list has their figures.
     #[cfg(windows)]
@@ -367,6 +447,10 @@ impl Procs {
     }
 
     fn kill(&mut self, pid: u32, start: u64) {
+        if crate::scan::demo::enabled() {
+            self.confirm = None;
+            return; // the pid is invented: it may be a real process here
+        }
         // look again first: the row may be old (paused) and the pid someone else's by now
         let id = sysinfo::Pid::from_u32(pid);
         self.sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, ProcessRefreshKind::nothing());
@@ -942,7 +1026,7 @@ impl App {
         // System
         let r = cr_of(4);
         card_head(ui, r, "System", Lu::Server, t.text_dim, None, &t);
-        big(ui, Pos2::new(r.left() + 14.0, r.top() + 60.0), &fmt_uptime(System::uptime()), "", 22.0, &t);
+        big(ui, Pos2::new(r.left() + 14.0, r.top() + 60.0), &fmt_uptime(if crate::scan::demo::enabled() { 5 * 3600 + 12 * 60 } else { System::uptime() }), "", 22.0, &t);
         ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, "Uptime", font(12.5), t.text_dim);
         ui.painter().line_segment([Pos2::new(r.left() + 14.0, r.top() + 150.0), Pos2::new(r.right() - 14.0, r.top() + 150.0)], Stroke::new(1.0, t.stroke));
         ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 172.0), Align2::LEFT_CENTER, "Load average", font(12.5), t.text_dim);
