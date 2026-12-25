@@ -1,0 +1,157 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: cargo test --release
+      - name: Build app (both architectures)
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          lipo -create -output neohtop-universal \
+            target/aarch64-apple-darwin/release/neohtop \
+            target/x86_64-apple-darwin/release/neohtop
+      - name: Bundle and package
+        run: |
+          scripts/bundle-macos.sh neohtop-universal dist
+          codesign --force --deep -s - dist/NeoHtop.app
+          python3 -m venv .venv && .venv/bin/pip install --quiet dmgbuild
+          .venv/bin/dmgbuild -s packaging/macos/dmg-settings.py -D app=dist/NeoHtop.app NeoHtop NeoHtop-macOS.dmg
+      - name: Build agents
+        run: |
+          cargo build --release --no-default-features --target aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/neohtop squirreldisk-agent-aarch64-apple-darwin
+          cargo build --release --no-default-features --target x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/neohtop squirreldisk-agent-x86_64-apple-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: NeoHtop-macOS.dmg
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          body_path: .github/release-notes.md
+          files: |
+            NeoHtop-macOS.dmg
+            squirreldisk-agent-aarch64-apple-darwin
+            squirreldisk-agent-x86_64-apple-darwin
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release
+      - run: cargo build --release
+      - run: copy target\release\neohtop.exe neohtop-x86_64-pc-windows-msvc.exe
+      # the headless build, a console program: the `neohtop` command (see console_shim)
+      - run: cargo build --release --no-default-features --target-dir target-cli
+      - run: copy target-cli\release\neohtop.exe neohtop.com
+      - name: Build MSI installer
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          wix build packaging/windows/neohtop.wxs -arch x64 -d Version=$version -d ExePath=target\release\neohtop.exe -d ComPath=neohtop.com -o NeoHtop-Windows.msi
+      - name: Check the embedded icon
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon("$PWD\neohtop-x86_64-pc-windows-msvc.exe")
+          $icon.ToBitmap().Save("$PWD\exe-icon.png")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            NeoHtop-Windows.msi
+            exe-icon.png
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          body_path: .github/release-notes.md
+          files: |
+            NeoHtop-Windows.msi
+            neohtop-x86_64-pc-windows-msvc.exe
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev
+      - run: cargo test --release
+      - name: Build and package app
+        run: |
+          cargo build --release
+          cp target/release/neohtop neohtop-x86_64-unknown-linux-gnu
+          mkdir -p pkg/NeoHtop
+          cp target/release/neohtop pkg/NeoHtop/
+          cp packaging/linux/neohtop.desktop pkg/NeoHtop/
+          cp assets/icon/neohtop-512.png pkg/NeoHtop/neohtop.png
+          tar -C pkg -czf NeoHtop-Linux-x86_64.tar.gz NeoHtop
+      - name: Build AppImage
+        run: |
+          wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -O appimagetool
+          chmod +x appimagetool
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/512x512/apps
+          cp target/release/neohtop AppDir/usr/bin/
+          # winit loads xkbcommon with dlopen, so it is not a linked dependency;
+          # bundle it for systems without it (e.g. minimal X11 setups)
+          sudo apt-get install -y libxkbcommon-x11-0 libxcb-xkb1
+          mkdir -p AppDir/usr/lib
+          for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+            cp -L "/usr/lib/x86_64-linux-gnu/$lib" AppDir/usr/lib/
+          done
+          ln -s libxkbcommon.so.0 AppDir/usr/lib/libxkbcommon.so
+          ln -s libxkbcommon-x11.so.0 AppDir/usr/lib/libxkbcommon-x11.so
+          install -m755 packaging/linux/AppRun AppDir/AppRun
+          cp packaging/linux/neohtop.desktop AppDir/
+          cp packaging/linux/neohtop.desktop AppDir/usr/share/applications/
+          cp assets/icon/neohtop-512.png AppDir/neohtop.png
+          cp assets/icon/neohtop-512.png AppDir/usr/share/icons/hicolor/512x512/apps/neohtop.png
+          cp assets/icon/neohtop-512.png AppDir/.DirIcon
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir NeoHtop-x86_64.AppImage
+          # smoke test: the bundled binary starts
+          APPIMAGE_EXTRACT_AND_RUN=1 ./NeoHtop-x86_64.AppImage --version
+          ls -la NeoHtop-x86_64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            NeoHtop-x86_64.AppImage
+      - name: Build agents (static, musl)
+        run: |
+          pip install ziglang
+          cargo install cargo-zigbuild --locked
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            cargo zigbuild --release --no-default-features --target $t
+            cp target/$t/release/neohtop squirreldisk-agent-$t
+          done
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          body_path: .github/release-notes.md
+          files: |
+            NeoHtop-x86_64.AppImage
+            NeoHtop-Linux-x86_64.tar.gz
+            neohtop-x86_64-unknown-linux-gnu
+            squirreldisk-agent-x86_64-unknown-linux-musl
+            squirreldisk-agent-aarch64-unknown-linux-musl

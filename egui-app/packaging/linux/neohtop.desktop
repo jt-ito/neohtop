@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=NeoHtop
+Comment=Processes, system monitor and disk usage
+Exec=neohtop
+Icon=neohtop
+Categories=Utility;System;FileTools;
+Terminal=false

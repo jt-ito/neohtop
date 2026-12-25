@@ -1,0 +1,1198 @@
+//! Processes tab (NeoHtop, ported to egui): header + toolbar, process table, stat cards.
+
+use super::app::{App, Screen};
+use super::lucide::Lu;
+use super::theme::{with_alpha, Theme};
+use super::widgets::{self, bold, cr, font, Icon};
+use crate::tree::fmt_size;
+use eframe::egui::{self, Align2, Color32, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+use sysinfo::{Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+pub const HEADER_H: f32 = 48.0;
+/// Width of the minimise / maximise / close buttons at the top right.
+pub const CAPTION_W: f32 = if cfg!(target_os = "macos") { 0.0 } else { 138.0 };
+const TOOLBAR_H: f32 = 56.0;
+const ROW_H: f32 = 36.0;
+const CARDS_H: f32 = 240.0;
+const HIST: usize = 80;
+const PAD: f32 = 16.0;
+const PER_PAGE: [usize; 4] = [15, 25, 50, 100];
+// column weights: name, pid, status, cpu, ram, virt, run time, actions
+const COLS: [f32; 8] = [3.0, 1.0, 1.3, 1.0, 1.2, 1.2, 1.5, 1.6];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SortBy {
+    Name,
+    Pid,
+    Status,
+    Cpu,
+    Ram,
+    Virt,
+    Run,
+}
+
+pub struct Row {
+    pub pid: u32,
+    pub name: String,
+    pub status: String,
+    pub cpu: f32,
+    pub ram: u64,
+    pub virt: u64,
+    pub run: u64,
+    pub exe: Option<std::path::PathBuf>,
+    pub cmd: String,
+    pub ppid: Option<u32>,
+    /// Start time: tells a process from a later one with the same pid.
+    pub start: u64,
+}
+
+pub struct Procs {
+    sys: System,
+    at: Instant,
+    pub rows: Vec<Row>,
+    pub cores: Vec<f32>,
+    pub cpu_total: f32,
+    pub mem_total: u64,
+    pub mem_used: u64,
+    pub disk_total: u64,
+    pub disk_used: u64,
+    disk_at: Instant,
+    pub cpu_hist: VecDeque<f32>,
+    pub mem_hist: VecDeque<f32>,
+    pub gpu_hist: VecDeque<f32>,
+    pub net_hist: VecDeque<f32>,
+    pub gpu: Option<crate::gpu::GpuDevice>,
+    gpu_mon: crate::gpu::Nvidia,
+    nets: Networks,
+    net_at: Instant,
+    pub net_rx: f64,
+    pub net_tx: f64,
+    pub load: [f64; 3],
+    pub search: String,
+    last_search: String,
+    pub status: Option<String>,
+    pub sort: SortBy,
+    pub desc: bool,
+    pub page: usize,
+    pub per_page: usize,
+    pub pinned: Vec<u32>,
+    /// Process (pid, start time) awaiting a second click on its kill button, and since when.
+    pub confirm: Option<(u32, u64, Instant)>,
+    pub paused: bool,
+    pub interval_ms: u64,
+    /// Open header dropdown: 1 = themes, 2 = more.
+    pub menu: u8,
+    /// Pid shown in the details dialog.
+    pub details: Option<u32>,
+    /// When the details dialog last copied a path, and for which pid.
+    copied: Option<(u32, Instant)>,
+    pub theme_q: String,
+    pub error: Option<String>,
+    logo: Option<egui::TextureHandle>,
+    icons: std::collections::HashMap<std::path::PathBuf, Option<egui::TextureHandle>>,
+    /// Processes Windows won't let us open, as of the last refresh.
+    #[cfg(windows)]
+    nt: (Instant, std::collections::HashMap<u32, NtProc>),
+}
+
+/// What Windows tells anyone about a process, even one it won't let us open.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct NtProc {
+    /// Start, in seconds since 1970.
+    start: u64,
+    /// Processor time used, in 100 ns.
+    cpu: i64,
+    ram: u64,
+    private: u64,
+}
+
+#[cfg(windows)]
+fn nt_processes() -> std::collections::HashMap<u32, NtProc> {
+    use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+    use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION as Info;
+    let mut out = std::collections::HashMap::new();
+    let mut buf: Vec<u64> = vec![0; 128 * 1024];
+    let mut need = 0u32;
+    // the list may grow between two calls
+    for _ in 0..6 {
+        // SAFETY: the buffer is valid for the length given, and aligned for the struct.
+        let st = unsafe { NtQuerySystemInformation(SystemProcessInformation, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut need) };
+        if st == 0 {
+            break;
+        }
+        if st != 0xC000_0004u32 as i32 {
+            return out; // anything but "buffer too small"
+        }
+        buf = vec![0; need as usize / 8 + 16 * 1024];
+        need = 0;
+    }
+    let mut at = 0;
+    while at + size_of::<Info>() <= (need as usize).min(buf.len() * 8) {
+        // SAFETY: the whole struct lies inside the buffer (checked above); it is plain data.
+        let i: Info = unsafe { buf.as_ptr().cast::<u8>().add(at).cast::<Info>().read_unaligned() };
+        let time = |k: usize| i64::from_le_bytes(i.Reserved1[k..k + 8].try_into().unwrap());
+        // Reserved1 holds: ... creation (24), user (32) and kernel (40) time
+        let start = (time(24) / 10_000_000 - 11_644_473_600).max(0) as u64;
+        out.insert(i.UniqueProcessId as usize as u32, NtProc { start, cpu: time(32) + time(40), ram: i.WorkingSetSize as u64, private: i.PagefileUsage as u64 });
+        if i.NextEntryOffset == 0 {
+            break;
+        }
+        at += i.NextEntryOffset as usize;
+    }
+    out
+}
+
+impl Default for Procs {
+    fn default() -> Self {
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        Procs {
+            sys,
+            at: Instant::now() - Duration::from_secs(10),
+            rows: Vec::new(),
+            cores: Vec::new(),
+            cpu_total: 0.0,
+            mem_total: 0,
+            mem_used: 0,
+            disk_total: 0,
+            disk_used: 0,
+            disk_at: Instant::now() - Duration::from_secs(60),
+            cpu_hist: VecDeque::new(),
+            mem_hist: VecDeque::new(),
+            gpu_hist: VecDeque::new(),
+            net_hist: VecDeque::new(),
+            gpu: None,
+            gpu_mon: Default::default(),
+            nets: Networks::new_with_refreshed_list(),
+            net_at: Instant::now(),
+            net_rx: 0.0,
+            net_tx: 0.0,
+            load: [0.0; 3],
+            search: String::new(),
+            last_search: String::new(),
+            status: None,
+            sort: SortBy::Cpu,
+            desc: true,
+            page: 0,
+            per_page: 25,
+            pinned: Vec::new(),
+            confirm: None,
+            paused: false,
+            interval_ms: 1500,
+            menu: 0,
+            details: None,
+            copied: None,
+            theme_q: String::new(),
+            error: None,
+            logo: None,
+            icons: Default::default(),
+            #[cfg(windows)]
+            nt: (Instant::now(), Default::default()),
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn load_icon(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureHandle> {
+    // The OS's own icon for the executable, as NeoHtop shows (file_icon_provider).
+    let ic = file_icon_provider::get_file_icon(path, 64).ok()?;
+    let (w, h) = (ic.width as usize, ic.height as usize);
+    if w == 0 || ic.pixels.len() != w * h * 4 {
+        return None;
+    }
+    let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &ic.pixels);
+    Some(ctx.load_texture(format!("proc-icon:{}", path.display()), img, egui::TextureOptions::LINEAR))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn load_icon(_: &egui::Context, _: &std::path::Path) -> Option<egui::TextureHandle> {
+    None
+}
+
+impl Procs {
+    /// Cached icon for an executable; at most `budget` new lookups per frame so the UI never stalls.
+    fn icon_for(&mut self, ctx: &egui::Context, exe: &std::path::Path, budget: &mut u32) -> Option<egui::TextureHandle> {
+        if let Some(e) = self.icons.get(exe) {
+            return e.clone();
+        }
+        if *budget == 0 {
+            ctx.request_repaint();
+            return None;
+        }
+        *budget -= 1;
+        if self.icons.len() > 256 {
+            self.icons.clear();
+        }
+        let tex = load_icon(ctx, exe);
+        self.icons.insert(exe.to_path_buf(), tex.clone());
+        tex
+    }
+}
+
+fn status_name(s: String) -> String {
+    match s.as_str() {
+        "Run" => "Running".into(),
+        "Sleep" => "Sleeping".into(),
+        "Stop" => "Stopped".into(),
+        _ => s,
+    }
+}
+
+fn push(h: &mut VecDeque<f32>, v: f32) {
+    if h.len() >= HIST {
+        h.pop_front();
+    }
+    h.push_back(v);
+}
+
+fn fmt_run(secs: u64) -> String {
+    format!("{}h {}m {}s", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+fn fmt_uptime(secs: u64) -> String {
+    format!("{}d {}h {}m", secs / 86400, secs / 3600 % 24, secs / 60 % 60)
+}
+
+impl Procs {
+    /// Refresh at most every 1.5s (sysinfo needs >=200ms between CPU samples).
+    pub fn tick(&mut self) {
+        if self.paused || self.at.elapsed() < Duration::from_millis(self.interval_ms) {
+            return;
+        }
+        self.at = Instant::now();
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cpu().with_memory().with_exe(UpdateKind::OnlyIfNotSet).with_cmd(UpdateKind::OnlyIfNotSet),
+        );
+        self.cores = self.sys.cpus().iter().map(|c| c.cpu_usage()).collect();
+        self.cpu_total = self.sys.global_cpu_usage();
+        self.mem_total = self.sys.total_memory();
+        self.mem_used = self.sys.used_memory();
+        let el = self.net_at.elapsed().as_secs_f64().max(0.001);
+        self.net_at = Instant::now();
+        self.nets.refresh(true);
+        let (rx, tx) = self.nets.iter().fold((0u64, 0u64), |a, (_, n)| (a.0 + n.received(), a.1 + n.transmitted()));
+        self.net_rx = rx as f64 / el;
+        self.net_tx = tx as f64 / el;
+        self.gpu = self.gpu_mon.collect().into_iter().next();
+        let la = System::load_average();
+        self.load = [la.one, la.five, la.fifteen];
+        push(&mut self.cpu_hist, self.cpu_total);
+        push(&mut self.mem_hist, if self.mem_total > 0 { self.mem_used as f32 / self.mem_total as f32 * 100.0 } else { 0.0 });
+        push(&mut self.gpu_hist, self.gpu.as_ref().and_then(|g| g.utilization).unwrap_or(0.0));
+        push(&mut self.net_hist, self.net_rx as f32);
+        if self.disk_at.elapsed() > Duration::from_secs(10) {
+            self.disk_at = Instant::now();
+            let disks = Disks::new_with_refreshed_list();
+            self.disk_total = disks.list().iter().map(|d| d.total_space()).sum();
+            self.disk_used = self.disk_total - disks.list().iter().map(|d| d.available_space()).sum::<u64>().min(self.disk_total);
+        }
+        // sysinfo reports 100% per core; Task Manager (Windows) shows share of the whole CPU.
+        let scale = if cfg!(windows) { self.cores.len().max(1) as f32 } else { 1.0 };
+        self.rows = self
+            .sys
+            .processes()
+            .iter()
+            .map(|(pid, p)| Row {
+                pid: pid.as_u32(),
+                name: p.name().to_string_lossy().into_owned(),
+                status: status_name(format!("{:?}", p.status())),
+                cpu: p.cpu_usage() / scale,
+                ram: p.memory(),
+                virt: p.virtual_memory(),
+                run: if p.start_time() == 0 { 0 } else { p.run_time() },
+                exe: p.exe().map(|e| e.to_path_buf()),
+                cmd: p.cmd().iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
+                ppid: p.parent().map(|p| p.as_u32()),
+                start: p.start_time(),
+            })
+            .collect();
+        #[cfg(windows)]
+        self.fill_protected();
+    }
+
+    /// Services and system processes can't be opened without administrator
+    /// rights, and come back empty: Windows' own list has their figures.
+    #[cfg(windows)]
+    fn fill_protected(&mut self) {
+        let new = nt_processes();
+        let (at, old) = std::mem::replace(&mut self.nt, (Instant::now(), new));
+        // processor time available since, in 100 ns, over all cores
+        let span = at.elapsed().as_nanos() as f64 / 100.0 * self.cores.len().max(1) as f64;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        for r in self.rows.iter_mut().filter(|r| r.start == 0 && r.pid != 0) {
+            let Some(p) = self.nt.1.get(&r.pid).filter(|p| p.start != 0) else { continue };
+            r.start = p.start;
+            r.run = now.saturating_sub(p.start);
+            r.ram = p.ram;
+            r.virt = p.private;
+            r.cpu = old.get(&r.pid).filter(|o| o.start == p.start).map_or(0.0, |o| ((p.cpu - o.cpu) as f64 / span * 100.0).clamp(0.0, 100.0) as f32);
+        }
+    }
+
+    fn visible(&self) -> Vec<&Row> {
+        let q = self.search.trim().to_lowercase();
+        let mut v: Vec<&Row> = self
+            .rows
+            .iter()
+            .filter(|r| self.status.as_ref().is_none_or(|s| &r.status == s))
+            .filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q) || r.pid.to_string() == q)
+            .collect();
+        v.sort_by(|a, b| {
+            let o = match self.sort {
+                SortBy::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortBy::Pid => a.pid.cmp(&b.pid),
+                SortBy::Status => a.status.cmp(&b.status),
+                SortBy::Cpu => a.cpu.total_cmp(&b.cpu),
+                SortBy::Ram => a.ram.cmp(&b.ram),
+                SortBy::Virt => a.virt.cmp(&b.virt),
+                SortBy::Run => a.run.cmp(&b.run),
+            };
+            if self.desc { o.reverse() } else { o }
+        });
+        // pinned processes always float to the top
+        v.sort_by_key(|r| !self.pinned.contains(&r.pid));
+        v
+    }
+
+    fn kill(&mut self, pid: u32, start: u64) {
+        // look again first: the row may be old (paused) and the pid someone else's by now
+        let id = sysinfo::Pid::from_u32(pid);
+        self.sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, ProcessRefreshKind::nothing());
+        let ok = self.sys.process(id).filter(|p| p.start_time() == start).is_some_and(|p| p.kill());
+        self.error = (!ok).then(|| format!("Could not kill process {pid} (access denied or already gone)"));
+        self.confirm = None;
+        if ok {
+            self.rows.retain(|r| r.pid != pid);
+        }
+        self.at = Instant::now() - Duration::from_secs(10);
+    }
+
+    /// "2m · 0–100%": what the history graphs cover at the current speed.
+    /// ponytail: older samples keep their old spacing right after a speed change
+    fn hist_label(&self, scale: &str) -> String {
+        let secs = HIST as u64 * self.interval_ms / 1000;
+        let span = if secs % 60 == 0 { format!("{}m", secs / 60) } else { format!("{}m {}s", secs / 60, secs % 60) };
+        format!("{span} · {scale}")
+    }
+
+}
+
+fn pill(ui: &mut Ui, rect: Rect, id: Id, label: &str, t: &Theme, active: bool) -> egui::Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    let fill = if active { with_alpha(t.accent, 0.25) } else if resp.hovered() { t.surface_hi } else { t.surface };
+    let stroke = if active { t.accent } else { t.stroke };
+    ui.painter().rect_filled(rect, cr(7.0), fill);
+    ui.painter().rect_stroke(rect, cr(7.0), Stroke::new(1.0, stroke), StrokeKind::Inside);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font(12.5), t.text);
+    resp
+}
+
+fn load_color(pct: f32, t: &Theme) -> Color32 {
+    if pct >= 80.0 { t.danger } else if pct >= 50.0 { t.warn } else { t.accent }
+}
+
+fn bar(ui: &Ui, rect: Rect, frac: f32, color: Color32, t: &Theme) {
+    let p = ui.painter();
+    p.rect_filled(rect, cr(rect.height() / 2.0), t.surface_hi);
+    let fill = Rect::from_min_size(rect.min, Vec2::new((rect.width() * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { rect.height() } else { 0.0 }), rect.height()));
+    p.rect_filled(fill, cr(rect.height() / 2.0), color);
+}
+
+fn card_head(ui: &Ui, r: Rect, title: &str, icon: super::lucide::Lu, tint: Color32, badge: Option<&str>, t: &Theme) {
+    let p = ui.painter();
+    p.rect_filled(r, cr(12.0), t.surface);
+    p.rect_stroke(r, cr(12.0), Stroke::new(1.0, t.stroke), StrokeKind::Inside);
+    let ib = Rect::from_min_size(Pos2::new(r.left() + 14.0, r.top() + 14.0), Vec2::splat(28.0));
+    p.rect_filled(ib, cr(7.0), with_alpha(tint, 0.18));
+    super::lucide::draw(p, icon, ib.shrink(6.0), tint);
+    let tr = p.text(Pos2::new(ib.right() + 10.0, ib.center().y), Align2::LEFT_CENTER, title, bold(14.0), t.text);
+    if let Some(b) = badge {
+        let w = p.layout_no_wrap(b.to_string(), font(11.0), t.text).size().x + 14.0;
+        let br = Rect::from_center_size(Pos2::new(r.right() - 14.0 - w / 2.0, ib.center().y), Vec2::new(w, 20.0));
+        if br.left() < tr.right() + 4.0 {
+            return; // narrow window: the title matters more
+        }
+        p.rect_filled(br, cr(10.0), t.surface_hi);
+        p.text(br.center(), Align2::CENTER_CENTER, b, font(11.0), t.text_dim);
+    }
+}
+
+/// Large figure with a smaller unit after it ("84.5" + "%").
+fn big(ui: &Ui, pos: Pos2, value: &str, unit: &str, size: f32, t: &Theme) {
+    let rr = ui.painter().text(pos, Align2::LEFT_TOP, value, bold(size), t.text);
+    if !unit.is_empty() {
+        ui.painter().text(Pos2::new(rr.right() + 4.0, rr.bottom() - 3.0), Align2::LEFT_BOTTOM, unit, font(size * 0.55), t.text_dim);
+    }
+}
+
+fn row(ui: &Ui, r: Rect, y: f32, k: &str, v: &str, vcol: Color32, t: &Theme) {
+    let vr = ui.painter().text(Pos2::new(r.right() - 14.0, y), Align2::RIGHT_CENTER, v, font(12.5), vcol);
+    let x = r.left() + 14.0;
+    let k = widgets::truncate(ui.painter(), k, &font(12.5), vr.left() - x - 4.0);
+    ui.painter().text(Pos2::new(x, y), Align2::LEFT_CENTER, k, font(12.5), t.text_dim);
+}
+
+/// Area chart of the last samples; "Collecting history…" until there are enough.
+fn spark(ui: &Ui, r: Rect, top: f32, data: &VecDeque<f32>, max: f32, color: Color32, label: &str, t: &Theme) {
+    let p = ui.painter();
+    let chart = Rect::from_min_max(Pos2::new(r.left() + 14.0, top), Pos2::new(r.right() - 14.0, r.bottom() - 30.0));
+    let step = chart.width() / (HIST - 1) as f32;
+    let pt = |i: usize, v: f32| Pos2::new(chart.right() - (data.len() - 1 - i) as f32 * step, chart.bottom() - (v / max).clamp(0.0, 1.0) * chart.height());
+    if data.len() < 5 {
+        for (i, v) in data.iter().enumerate() {
+            p.circle_filled(pt(i, *v), 1.8, color);
+        }
+        p.text(Pos2::new(r.left() + 14.0, r.bottom() - 14.0), Align2::LEFT_CENTER, "Collecting history…", font(11.0), t.text_faint);
+        return;
+    }
+    let pts: Vec<Pos2> = data.iter().enumerate().map(|(i, v)| pt(i, *v)).collect();
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        p.add(Shape::convex_polygon(vec![a, b, Pos2::new(b.x, chart.bottom()), Pos2::new(a.x, chart.bottom())], with_alpha(color, 0.16), Stroke::NONE));
+    }
+    p.add(Shape::line(pts, Stroke::new(1.6, color)));
+    p.text(Pos2::new(r.left() + 14.0, r.bottom() - 14.0), Align2::LEFT_CENTER, label, font(11.0), t.text_faint);
+}
+
+fn rate(bytes: f64) -> String {
+    format!("{}/s", fmt_size(bytes as u64))
+}
+
+impl App {
+    /// Wide invisible resize zones around the undecorated window (the OS border is only ~1px).
+    pub fn resize_ui(&mut self, ui: &Ui, screen: Rect) {
+        use egui::{CursorIcon as C, ResizeDirection as D};
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let ctx = ui.ctx();
+        if ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
+            return;
+        }
+        let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+        let (edge, corner) = (8.0, 18.0);
+        let (l, r) = (p.x - screen.left() < edge, screen.right() - p.x < edge);
+        let (t, b) = (p.y - screen.top() < edge, screen.bottom() - p.y < edge);
+        // corners get a larger square than the straight edges
+        let cl = p.x - screen.left() < corner;
+        let cr_ = screen.right() - p.x < corner;
+        let ct = p.y - screen.top() < corner;
+        let cb = screen.bottom() - p.y < corner;
+        // keep the caption buttons (top right) clickable
+        if ct && p.x > screen.right() - CAPTION_W - 4.0 && p.y < screen.top() + 34.0 {
+            return;
+        }
+        let hit = match (cl && ct, cr_ && ct, cl && cb, cr_ && cb) {
+            (true, ..) => Some((D::NorthWest, C::ResizeNorthWest)),
+            (_, true, ..) => Some((D::NorthEast, C::ResizeNorthEast)),
+            (_, _, true, _) => Some((D::SouthWest, C::ResizeSouthWest)),
+            (_, _, _, true) => Some((D::SouthEast, C::ResizeSouthEast)),
+            _ if l => Some((D::West, C::ResizeWest)),
+            _ if r => Some((D::East, C::ResizeEast)),
+            _ if t => Some((D::North, C::ResizeNorth)),
+            _ if b => Some((D::South, C::ResizeSouth)),
+            _ => None,
+        };
+        if let Some((dir, cursor)) = hit {
+            ctx.set_cursor_icon(cursor);
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+            }
+        }
+    }
+
+    /// Min / maximise / close buttons in the theme colours (replaces the native frame).
+    pub fn caption_ui(&mut self, ui: &mut Ui, screen: Rect) {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let t = self.theme.clone();
+        let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        // as high as the bar they sit on, so they line up with its icons
+        let h = if matches!(self.screen, Screen::Processes | Screen::Home) { HEADER_H } else { self.chrome.0 * 2.0 };
+        for i in 0..3 {
+            let rect = Rect::from_min_size(Pos2::new(screen.right() - 46.0 * (3 - i) as f32, screen.top()), Vec2::new(46.0, h));
+            let resp = ui.interact(rect, Id::new("caption").with(i), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, 0.0, if i == 2 { t.danger } else { t.surface_hi });
+            }
+            let c = rect.center();
+            let ink = if i == 2 && resp.hovered() { Color32::WHITE } else { t.text_dim };
+            let st = Stroke::new(1.3, ink);
+            match i {
+                0 => {
+                    ui.painter().line_segment([c - Vec2::new(5.0, 0.0), c + Vec2::new(5.0, 0.0)], st);
+                }
+                1 if maximized => {
+                    ui.painter().rect_stroke(Rect::from_center_size(c + Vec2::new(1.5, -1.5), Vec2::splat(7.0)), 0.0, st, StrokeKind::Middle);
+                    ui.painter().rect_stroke(Rect::from_center_size(c + Vec2::new(-1.5, 1.5), Vec2::splat(7.0)), 0.0, st, StrokeKind::Middle);
+                }
+                1 => {
+                    ui.painter().rect_stroke(Rect::from_center_size(c, Vec2::splat(10.0)), 0.0, st, StrokeKind::Middle);
+                }
+                _ => {
+                    ui.painter().line_segment([c - Vec2::splat(5.0), c + Vec2::splat(5.0)], st);
+                    ui.painter().line_segment([c + Vec2::new(-5.0, 5.0), c + Vec2::new(5.0, -5.0)], st);
+                }
+            }
+            if resp.clicked() {
+                let cmd = match i {
+                    0 => egui::ViewportCommand::Minimized(true),
+                    1 => egui::ViewportCommand::Maximized(!maximized),
+                    _ => egui::ViewportCommand::Close,
+                };
+                ui.ctx().send_viewport_cmd(cmd);
+            }
+        }
+    }
+
+    /// Top bar shared by both tabs: logo, name and the Processes | Disks switcher, so the tabs never move.
+    pub fn header_bar(&mut self, ui: &mut Ui, screen: Rect) -> Rect {
+        let t = self.theme.clone();
+        let header = Rect::from_min_size(screen.min, Vec2::new(screen.width(), HEADER_H));
+        // own id: the Disks screen registers its own "window-drag" area at the same position
+        let drag = ui.interact(header, Id::new("hdr-drag"), Sense::click_and_drag());
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if drag.double_clicked() {
+            let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+        }
+        ui.painter().rect_filled(header, 0.0, t.surface);
+        ui.painter().line_segment([header.left_bottom(), header.right_bottom()], Stroke::new(1.0, t.stroke));
+        let logo = self.procs.logo.get_or_insert_with(|| {
+            let pm = tiny_skia::Pixmap::decode_png(include_bytes!("../../assets/icon/neohtop-128.png")).expect("bundled icon");
+            let img = egui::ColorImage::from_rgba_unmultiplied([pm.width() as usize, pm.height() as usize], &crate::icon::rgba(&pm));
+            ui.ctx().load_texture("neohtop-logo", img, egui::TextureOptions::LINEAR)
+        });
+        let logo_r = Rect::from_center_size(Pos2::new(header.left() + PAD + 11.0, header.center().y), Vec2::splat(22.0));
+        ui.painter().image(logo.id(), logo_r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        ui.painter().text(Pos2::new(logo_r.right() + 8.0, header.center().y), Align2::LEFT_CENTER, "NeoHtop", bold(15.0), t.text);
+        self.tabs_ui(ui, screen, header.top() + (HEADER_H - 28.0) / 2.0);
+        header
+    }
+
+    /// Processes | Disks switcher, centred at `y`.
+    pub fn tabs_ui(&mut self, ui: &mut Ui, screen: Rect, y: f32) {
+        let t = self.theme.clone();
+        let tabs = [("Processes", Screen::Processes), ("Disks", Screen::Home)];
+        let (w, h, gap) = (104.0, 28.0, 6.0);
+        let x0 = screen.center().x - (w * tabs.len() as f32 + gap * (tabs.len() - 1) as f32) / 2.0;
+        for (i, (label, target)) in tabs.iter().enumerate() {
+            let rect = Rect::from_min_size(Pos2::new(x0 + i as f32 * (w + gap), y), Vec2::new(w, h));
+            let active = self.screen == *target;
+            let resp = ui.interact(rect, Id::new("tab").with(i), Sense::click());
+            let fill = if active { t.accent } else if resp.hovered() { t.surface_hi } else { t.surface };
+            let ink = if active { t.bg_top } else { t.text };
+            ui.painter().rect_filled(rect, h / 2.0, fill);
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, *label, bold(13.0), ink);
+            if resp.clicked() {
+                self.screen = *target;
+            }
+        }
+    }
+
+    pub fn procs_ui(&mut self, ui: &mut Ui, screen: Rect) {
+        self.procs.tick();
+        let t = self.theme.clone();
+
+        // ---- header bar (shared with the Disks tab)
+        let header = self.header_bar(ui, screen);
+        // header controls, as in NeoHtop: [Live] [pause] | [theme] [more]; 32px ghost icon buttons
+        let cy = header.center().y;
+        let mut x = header.right() - CAPTION_W - 12.0;
+        let icon_btn = |ui: &mut Ui, id: &str, active: bool, x: &mut f32| -> (Rect, bool) {
+            let r = Rect::from_center_size(Pos2::new(*x - 16.0, cy), Vec2::splat(32.0));
+            *x -= 36.0;
+            let resp = ui.interact(r, Id::new(id), Sense::click());
+            if active || resp.hovered() {
+                ui.painter().rect_filled(r, cr(8.0), t.surface_hi);
+            }
+            (r, resp.clicked())
+        };
+        let ink = Stroke::new(1.6, t.text);
+        let (more_r, more_c) = icon_btn(ui, "hdr-more", self.procs.menu == 2, &mut x);
+        for dx in [-5.3, 0.0, 5.3] {
+            ui.painter().circle_filled(more_r.center() + Vec2::new(dx, 0.0), 1.4, t.text);
+        }
+        let (theme_r, theme_c) = icon_btn(ui, "hdr-theme", self.procs.menu == 1, &mut x);
+        ui.painter().circle_stroke(theme_r.center(), 6.7, ink);
+        for (dx, dy) in [(1.0, -3.7), (3.7, -1.0), (-2.3, -3.0), (-3.7, 0.3)] {
+            ui.painter().circle_filled(theme_r.center() + Vec2::new(dx, dy), 1.0, t.text);
+        }
+        x -= 9.0;
+        ui.painter().line_segment([Pos2::new(x + 4.0, cy - 8.0), Pos2::new(x + 4.0, cy + 8.0)], Stroke::new(1.0, t.stroke));
+        let (pause_r, pause_c) = icon_btn(ui, "hdr-pause", self.procs.paused, &mut x);
+        let pc = pause_r.center();
+        if self.procs.paused {
+            ui.painter().add(Shape::closed_line(vec![pc + Vec2::new(-3.5, -5.5), pc + Vec2::new(-3.5, 5.5), pc + Vec2::new(5.0, 0.0)], ink));
+        } else {
+            for dx in [-4.0, 4.0] {
+                ui.painter().rect_stroke(Rect::from_center_size(pc + Vec2::new(dx, 0.0), Vec2::new(2.8, 10.0)), 1.0, ink, StrokeKind::Middle);
+            }
+        }
+        if pause_c {
+            self.procs.paused = !self.procs.paused;
+        }
+        if theme_c {
+            self.procs.menu = if self.procs.menu == 1 { 0 } else { 1 };
+            self.procs.theme_q.clear();
+        }
+        if more_c {
+            self.procs.menu = if self.procs.menu == 2 { 0 } else { 2 };
+        }
+        let secs = self.procs.interval_ms as f32 / 1000.0;
+        let live = if self.procs.paused { "Paused".to_string() } else { format!("Live · {secs}s") };
+        let lw = ui.painter().layout_no_wrap(live.clone(), font(12.0), t.text_dim).size().x;
+        let live_r = Rect::from_min_max(Pos2::new(x - lw - 24.0, cy - 14.0), Pos2::new(x - 4.0, cy + 14.0));
+        if ui.interact(live_r, Id::new("hdr-live"), Sense::click()).clicked() {
+            // click the pill to cycle the refresh interval
+            self.procs.interval_ms = match self.procs.interval_ms { 1000 => 1500, 1500 => 3000, _ => 1000 };
+        }
+        ui.painter().circle_filled(Pos2::new(live_r.left() + 8.0, cy), 3.0, if self.procs.paused { t.text_faint } else { t.ok });
+        ui.painter().text(Pos2::new(live_r.left() + 18.0, cy), Align2::LEFT_CENTER, live, font(12.0), t.text_dim);
+        let menu_anchor = if self.procs.menu == 1 { theme_r } else { more_r };
+
+        // ---- toolbar
+        let tb_y = header.bottom() + (TOOLBAR_H - 32.0) / 2.0;
+        let search = Rect::from_min_size(Pos2::new(screen.left() + PAD, tb_y), Vec2::new((screen.width() - 690.0).clamp(150.0, 260.0), 32.0));
+        widgets::text_input(ui, search, Id::new("proc-search"), &mut self.procs.search, "Search processes", &t);
+        if self.procs.search != self.procs.last_search {
+            self.procs.last_search = self.procs.search.clone();
+            self.procs.page = 0;
+        }
+        let mut statuses: Vec<String> = self.procs.rows.iter().map(|r| r.status.clone()).collect();
+        statuses.sort();
+        statuses.dedup();
+        let status_label = self.procs.status.clone().unwrap_or_else(|| "All Statuses".into());
+        let sp = Rect::from_min_size(Pos2::new(search.right() + 10.0, tb_y), Vec2::new(130.0, 32.0));
+        if pill(ui, sp, Id::new("status-pill"), &status_label, &t, self.procs.menu == 4).clicked() {
+            self.procs.menu = if self.procs.menu == 4 { 0 } else { 4 };
+        }
+        let pp = Rect::from_min_size(Pos2::new(sp.right() + 10.0, tb_y), Vec2::new(130.0, 32.0));
+        if pill(ui, pp, Id::new("per-page"), &format!("{} per page", self.procs.per_page), &t, self.procs.menu == 3).clicked() {
+            self.procs.menu = if self.procs.menu == 3 { 0 } else { 3 };
+        }
+        for r in [sp, pp] {
+            widgets::draw_icon(ui.painter(), Icon::Expand, Rect::from_center_size(Pos2::new(r.right() - 14.0, r.center().y), Vec2::splat(12.0)), t.text_dim);
+        }
+
+        // ---- layout of table + cards
+        let cards_top = screen.bottom() - CARDS_H - PAD;
+        let table_top = header.bottom() + TOOLBAR_H;
+        let head_y = table_top;
+        let rows_y = head_y + ROW_H;
+        let page_size = self.procs.per_page;
+        let visible = self.procs.visible();
+        let total = visible.len();
+        let pages = total.div_ceil(page_size).max(1);
+        let page = self.procs.page.min(pages - 1);
+        let page_rows: Vec<((u32, u64), String, String, f32, u64, u64, u64, Option<std::path::PathBuf>)> = visible
+            .iter()
+            .skip(page * page_size)
+            .take(page_size)
+            .map(|r| ((r.pid, r.start), r.name.clone(), r.status.clone(), r.cpu, r.ram, r.virt, r.run, r.exe.clone()))
+            .collect();
+        drop(visible);
+        self.procs.page = page;
+
+        // pagination (right side of toolbar)
+        let mut x = screen.right() - PAD;
+        let nav = |ui: &mut Ui, label: &str, enabled: bool, id: &str, x: &mut f32| -> bool {
+            let r = Rect::from_min_size(Pos2::new(*x - 34.0, tb_y), Vec2::new(34.0, 32.0));
+            *x -= 40.0;
+            enabled && pill(ui, r, Id::new(id), label, &t, false).clicked() || {
+                if !enabled {
+                    ui.painter().rect_filled(r, cr(7.0), with_alpha(t.surface, 0.5));
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font(12.5), t.text_faint);
+                }
+                false
+            }
+        };
+        let p = self.procs.page;
+        if nav(ui, "»»", p + 1 < pages, "pg-last", &mut x) {
+            self.procs.page = pages - 1;
+        }
+        if nav(ui, "»", p + 1 < pages, "pg-next", &mut x) {
+            self.procs.page += 1;
+        }
+        let label = format!("Page {} of {}  ({} processes)", p + 1, pages, total);
+        ui.painter().text(Pos2::new(x - 4.0, tb_y + 16.0), Align2::RIGHT_CENTER, &label, font(12.5), t.text_dim);
+        x -= ui.painter().layout_no_wrap(label, font(12.5), t.text).size().x + 12.0;
+        if nav(ui, "«", p > 0, "pg-prev", &mut x) {
+            self.procs.page -= 1;
+        }
+        if nav(ui, "««", p > 0, "pg-first", &mut x) {
+            self.procs.page = 0;
+        }
+
+        // ---- table header
+        let inner_w = screen.width() - PAD * 2.0;
+        let sum: f32 = COLS.iter().sum();
+        let col_x: Vec<f32> = COLS.iter().scan(screen.left() + PAD, |acc, w| { let x = *acc; *acc += inner_w * w / sum; Some(x) }).collect();
+        let col_w = |i: usize| inner_w * COLS[i] / sum;
+        ui.painter().rect_filled(Rect::from_min_size(Pos2::new(screen.left(), head_y), Vec2::new(screen.width(), ROW_H)), 0.0, t.surface);
+        let heads = [("Process Name", Some(SortBy::Name)), ("PID", Some(SortBy::Pid)), ("Status", Some(SortBy::Status)), ("CPU %", Some(SortBy::Cpu)), ("RAM", Some(SortBy::Ram)), ("VIRT", Some(SortBy::Virt)), ("Run Time", Some(SortBy::Run)), ("Actions", None)];
+        for (i, (label, key)) in heads.iter().enumerate() {
+            let rect = Rect::from_min_size(Pos2::new(col_x[i], head_y), Vec2::new(col_w(i), ROW_H));
+            let active = *key == Some(self.procs.sort);
+            let ink = if active { t.accent } else { t.text_dim };
+            let tr = ui.painter().text(Pos2::new(rect.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, *label, bold(12.5), ink);
+            if active {
+                let (cx, cy) = (tr.right() + 10.0, rect.center().y);
+                let d = if self.procs.desc { 1.0 } else { -1.0 };
+                ui.painter().add(Shape::convex_polygon(vec![Pos2::new(cx - 4.0, cy - 2.5 * d), Pos2::new(cx + 4.0, cy - 2.5 * d), Pos2::new(cx, cy + 3.0 * d)], ink, Stroke::NONE));
+            }
+            if let Some(k) = key {
+                if ui.interact(rect, Id::new("sort").with(i), Sense::click()).clicked() {
+                    if self.procs.sort == *k {
+                        self.procs.desc = !self.procs.desc;
+                    } else {
+                        self.procs.sort = *k;
+                        self.procs.desc = *k != SortBy::Name;
+                    }
+                }
+            }
+        }
+        ui.painter().line_segment([Pos2::new(screen.left(), rows_y), Pos2::new(screen.right(), rows_y)], Stroke::new(1.0, t.stroke));
+
+        // ---- rows
+        let mut do_kill = None;
+        let mut toggle_pin = None;
+        let ctx = ui.ctx().clone();
+        let mut budget = 4u32;
+        // an open menu or dialog keeps the table still
+        let blocked = self.procs.menu != 0 || self.procs.details.is_some();
+        self.procs.confirm = self.procs.confirm.filter(|c| c.2.elapsed() < Duration::from_secs(4));
+        let note = match (&self.procs.error, self.procs.confirm) {
+            (Some(e), _) => Some(e.clone()),
+            (None, Some((pid, ..))) => Some(format!("Click the red X again to end process {pid}")),
+            _ => None,
+        };
+        let list = Rect::from_min_max(Pos2::new(screen.left(), rows_y), Pos2::new(screen.right(), cards_top - if note.is_some() { 30.0 } else { 8.0 }));
+        let mut table = ui.new_child(egui::UiBuilder::new().max_rect(list));
+        let scroll = egui::ScrollArea::vertical().id_salt(("proc-rows", page)).auto_shrink([false, false]);
+        let scroll = if blocked { scroll.scroll_source(egui::containers::scroll_area::ScrollSource::NONE) } else { scroll };
+        scroll.show(&mut table, |ui| {
+        let (area, _) = ui.allocate_exact_size(Vec2::new(list.width(), page_rows.len() as f32 * ROW_H), Sense::hover());
+        for (n, ((pid, start), name, status, cpu, ram, virt, run, exe)) in page_rows.iter().enumerate() {
+            let y = area.top() + n as f32 * ROW_H;
+            if y > list.bottom() || y + ROW_H < list.top() {
+                continue;
+            }
+            let row = Rect::from_min_size(Pos2::new(screen.left(), y), Vec2::new(screen.width(), ROW_H));
+            let hover = !blocked && ui.rect_contains_pointer(row);
+            if hover {
+                ui.painter().rect_filled(row, 0.0, with_alpha(t.surface, 0.7));
+            }
+            ui.painter().line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, with_alpha(t.stroke, 0.6)));
+            let cy = row.center().y;
+            let pinned = self.procs.pinned.contains(pid);
+            let nf = font(13.0);
+            let icon_r = Rect::from_center_size(Pos2::new(col_x[0] + 16.0, cy), Vec2::splat(20.0));
+            let tex = exe.as_ref().and_then(|e| self.procs.icon_for(&ctx, e, &mut budget));
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            match (&tex, &self.procs.logo) {
+                (Some(t_), _) => {
+                    ui.painter().image(t_.id(), icon_r, uv, Color32::WHITE);
+                }
+                // no icon available: NeoHtop's mark, faded
+                (None, Some(l)) => {
+                    ui.painter().image(l.id(), icon_r, uv, with_alpha(Color32::WHITE, 0.35));
+                }
+                _ => {}
+            }
+            let name_t = widgets::truncate(ui.painter(), name, &nf, col_w(0) - 44.0);
+            let sdot = match status.as_str() { "Running" => t.ok, "Sleeping" | "Idle" => t.text_faint, _ => t.warn };
+            let cpu_col = if *cpu >= 50.0 { t.danger } else if *cpu >= 20.0 { t.warn } else { t.text };
+            let mono = egui::FontId::monospace(12.5);
+            ui.painter().text(Pos2::new(col_x[0] + 34.0, cy), Align2::LEFT_CENTER, name_t, nf, t.text);
+            ui.painter().text(Pos2::new(col_x[1] + 6.0, cy), Align2::LEFT_CENTER, pid.to_string(), mono.clone(), t.text_dim);
+            ui.painter().circle_filled(Pos2::new(col_x[2] + 9.0, cy), 3.5, sdot);
+            ui.painter().text(Pos2::new(col_x[2] + 20.0, cy), Align2::LEFT_CENTER, status, font(13.0), t.text);
+            ui.painter().text(Pos2::new(col_x[3] + 6.0, cy), Align2::LEFT_CENTER, format!("{cpu:.1}%"), mono.clone(), cpu_col);
+            ui.painter().text(Pos2::new(col_x[4] + 6.0, cy), Align2::LEFT_CENTER, fmt_size(*ram), mono.clone(), t.text);
+            ui.painter().text(Pos2::new(col_x[5] + 6.0, cy), Align2::LEFT_CENTER, fmt_size(*virt), mono.clone(), t.text_dim);
+            ui.painter().text(Pos2::new(col_x[6] + 6.0, cy), Align2::LEFT_CENTER, if *start == 0 { "—".into() } else { fmt_run(*run) }, mono, t.text_dim);
+
+            // actions: pin, info, kill (28px bordered buttons, lucide icons)
+            let btn = |ui: &mut Ui, i: usize, id: &str, icon: Lu, fill: Option<Color32>, ink: Color32, edge: Color32| -> bool {
+                let r = Rect::from_center_size(Pos2::new(col_x[7] + 18.0 + i as f32 * 36.0, cy), Vec2::splat(28.0));
+                let resp = ui.interact(r, Id::new(id).with(*pid), Sense::click());
+                let bg = fill.unwrap_or(if resp.hovered() { t.surface_hi } else { t.surface });
+                ui.painter().rect_filled(r, cr(7.0), bg);
+                ui.painter().rect_stroke(r, cr(7.0), Stroke::new(1.0, edge), StrokeKind::Inside);
+                super::lucide::draw(ui.painter(), icon, r.shrink(7.0), ink);
+                resp.clicked()
+            };
+            if btn(ui, 0, "pin", Lu::Pin, pinned.then(|| with_alpha(t.accent, 0.25)), if pinned { t.accent } else { t.text_dim }, if pinned { t.accent } else { t.stroke }) {
+                toggle_pin = Some(*pid);
+            }
+            if btn(ui, 1, "info", Lu::Info, None, t.text_dim, t.stroke) {
+                self.procs.details = Some(*pid);
+            }
+            let armed = self.procs.confirm.is_some_and(|c| (c.0, c.1) == (*pid, *start));
+            if btn(ui, 2, "kill", Lu::X, armed.then_some(t.danger), if armed { Color32::WHITE } else { t.danger }, with_alpha(t.danger, 0.7)) {
+                if armed {
+                    do_kill = Some((*pid, *start));
+                } else {
+                    self.procs.confirm = Some((*pid, *start, Instant::now()));
+                    self.procs.error = None;
+                }
+            }
+        }
+        });
+        if let Some(pid) = toggle_pin {
+            match self.procs.pinned.iter().position(|p| *p == pid) {
+                Some(i) => { self.procs.pinned.remove(i); }
+                None => self.procs.pinned.push(pid),
+            }
+        }
+        if let Some((pid, start)) = do_kill {
+            self.procs.kill(pid, start);
+        }
+        if let Some(n) = note {
+            ui.painter().text(Pos2::new(screen.left() + PAD, cards_top - 10.0), Align2::LEFT_BOTTOM, n, font(12.0), t.danger);
+        }
+
+        // ---- stat cards: CPU, Memory, GPU, Storage, System, Network (NeoHtop's row)
+        let gap = 12.0;
+        let cw = (screen.width() - PAD * 2.0 - gap * 5.0) / 6.0;
+        let cr_of = |i: usize| Rect::from_min_size(Pos2::new(screen.left() + PAD + i as f32 * (cw + gap), cards_top), Vec2::new(cw, CARDS_H));
+        let pr = &self.procs;
+        let split = |s: String| -> (String, String) { s.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((s.clone(), String::new())) };
+        let hist_label = &pr.hist_label("0–100%");
+
+        // CPU
+        let r = cr_of(0);
+        card_head(ui, r, "CPU", Lu::Cpu, t.accent, Some(&format!("{} cores", pr.cores.len())), &t);
+        big(ui, Pos2::new(r.left() + 14.0, r.top() + 56.0), &format!("{:.1}", pr.cpu_total), "%", 30.0, &t);
+        ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, "Average utilization", font(12.5), t.text_dim);
+        let n = pr.cores.len().min(16).max(1);
+        let step = (r.width() - 28.0) / n as f32;
+        for (i, c) in pr.cores.iter().take(n).enumerate() {
+            let x = r.left() + 14.0 + i as f32 * step;
+            let b = Rect::from_min_size(Pos2::new(x, r.top() + 120.0), Vec2::new((step - 4.0).max(2.0), 4.0));
+            ui.painter().rect_filled(b, cr(2.0), t.surface_hi);
+            ui.painter().rect_filled(Rect::from_min_size(b.min, Vec2::new(b.width() * (c / 100.0).clamp(0.0, 1.0), 4.0)), cr(2.0), load_color(*c, &t));
+            ui.painter().text(Pos2::new(b.center().x, r.top() + 135.0), Align2::CENTER_CENTER, i.to_string(), font(10.0), t.text_faint);
+        }
+        spark(ui, r, r.top() + 152.0, &pr.cpu_hist, 100.0, t.accent, hist_label, &t);
+
+        // Memory
+        let r = cr_of(1);
+        card_head(ui, r, "Memory", Lu::MemoryStick, t.danger, None, &t);
+        let (v, u) = split(fmt_size(pr.mem_used));
+        big(ui, Pos2::new(r.left() + 14.0, r.top() + 56.0), &v, &u, 30.0, &t);
+        ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, format!("used of {}", fmt_size(pr.mem_total)), font(12.5), t.text_dim);
+        let mem_pct = if pr.mem_total > 0 { pr.mem_used as f32 / pr.mem_total as f32 * 100.0 } else { 0.0 };
+        row(ui, r, r.top() + 126.0, "Not in use", &fmt_size(pr.mem_total.saturating_sub(pr.mem_used)), t.text, &t);
+        row(ui, r, r.top() + 148.0, "Utilization", &format!("{mem_pct:.1}%"), t.text, &t);
+        spark(ui, r, r.top() + 164.0, &pr.mem_hist, 100.0, t.danger, hist_label, &t);
+
+        // GPU
+        let r = cr_of(2);
+        card_head(ui, r, "GPU", Lu::Gpu, t.ok, None, &t);
+        match &pr.gpu {
+            Some(g) => {
+                let (val, unit) = g.utilization.map(|u| (format!("{u:.1}"), "%")).unwrap_or(("—".into(), ""));
+                big(ui, Pos2::new(r.left() + 14.0, r.top() + 56.0), &val, unit, 30.0, &t);
+                let name = widgets::truncate(ui.painter(), &g.name, &font(12.5), r.width() - 28.0);
+                ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, name, font(12.5), t.text_dim);
+                if let Some(m) = g.mem_used {
+                    ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 124.0), Align2::LEFT_CENTER, match g.mem_total { Some(tot) => format!("{} of {}", fmt_size(m), fmt_size(tot)), None => format!("Memory · {}", fmt_size(m)) }, font(12.5), t.text_dim);
+                }
+                spark(ui, r, r.top() + 164.0, &pr.gpu_hist, 100.0, t.ok, hist_label, &t);
+            }
+            None => {
+                big(ui, Pos2::new(r.left() + 14.0, r.top() + 56.0), "—", "", 30.0, &t);
+                ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, "No NVIDIA GPU data", font(12.5), t.text_dim);
+            }
+        }
+
+        // Storage
+        let r = cr_of(3);
+        card_head(ui, r, "Storage", Lu::HardDrive, t.accent2, None, &t);
+        let free = pr.disk_total.saturating_sub(pr.disk_used);
+        let (v, u) = split(fmt_size(free));
+        big(ui, Pos2::new(r.left() + 14.0, r.top() + 56.0), &v, &u, 30.0, &t);
+        ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, format!("free of {}", fmt_size(pr.disk_total)), font(12.5), t.text_dim);
+        let d_pct = if pr.disk_total > 0 { pr.disk_used as f32 / pr.disk_total as f32 * 100.0 } else { 0.0 };
+        row(ui, r, r.top() + 126.0, "Used", &fmt_size(pr.disk_used), t.warn, &t);
+        bar(ui, Rect::from_min_size(Pos2::new(r.left() + 14.0, r.bottom() - 46.0), Vec2::new(r.width() - 28.0, 8.0)), d_pct / 100.0, t.accent2, &t);
+        ui.painter().circle_filled(Pos2::new(r.left() + 18.0, r.bottom() - 22.0), 3.0, t.accent2);
+        ui.painter().text(Pos2::new(r.left() + 28.0, r.bottom() - 22.0), Align2::LEFT_CENTER, format!("{d_pct:.1}% used"), font(11.0), t.text_dim);
+        if r.width() > 170.0 {
+            ui.painter().text(Pos2::new(r.right() - 14.0, r.bottom() - 22.0), Align2::RIGHT_CENTER, format!("{:.1}% free", 100.0 - d_pct), font(11.0), t.text_dim);
+        }
+
+        // System
+        let r = cr_of(4);
+        card_head(ui, r, "System", Lu::Server, t.text_dim, None, &t);
+        big(ui, Pos2::new(r.left() + 14.0, r.top() + 60.0), &fmt_uptime(System::uptime()), "", 22.0, &t);
+        ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, "Uptime", font(12.5), t.text_dim);
+        ui.painter().line_segment([Pos2::new(r.left() + 14.0, r.top() + 150.0), Pos2::new(r.right() - 14.0, r.top() + 150.0)], Stroke::new(1.0, t.stroke));
+        ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 172.0), Align2::LEFT_CENTER, "Load average", font(12.5), t.text_dim);
+        let load = if cfg!(windows) { "Not provided on Windows.".to_string() } else { format!("{:.2} · {:.2} · {:.2}", pr.load[0], pr.load[1], pr.load[2]) };
+        let g = ui.painter().layout(load, font(12.5), t.text, r.width() - 28.0);
+        ui.painter().galley(Pos2::new(r.left() + 14.0, r.top() + 190.0), g, t.text);
+
+        // Network
+        let r = cr_of(5);
+        card_head(ui, r, "Network", Lu::Network, t.accent, None, &t);
+        let (v, u) = split(fmt_size(pr.net_rx as u64));
+        big(ui, Pos2::new(r.left() + 14.0, r.top() + 56.0), &v, &format!("{u}/s"), 30.0, &t);
+        ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, "↓ Received", font(12.5), t.text_dim);
+        row(ui, r, r.top() + 126.0, "↑ Sent", &rate(pr.net_tx), t.text, &t);
+        let nmax = (pr.net_hist.iter().cloned().fold(0.0_f32, f32::max) * 1.2).max(1024.0);
+        spark(ui, r, r.top() + 150.0, &pr.net_hist, nmax, t.accent, &pr.hist_label("auto"), &t);
+
+        // ---- header popovers (drawn last so they sit on top)
+        if self.procs.menu != 0 {
+            let top = header.bottom() + 4.0;
+            // clicks beside the menu only close it, they never reach the table
+            ui.interact(Rect::from_min_max(Pos2::new(screen.left(), table_top), screen.max), Id::new("menu-scrim"), Sense::click_and_drag());
+            let shadow = |ui: &Ui, r: Rect| {
+                ui.interact(r, Id::new("menu-back"), Sense::click_and_drag());
+                ui.painter().rect_filled(r.translate(Vec2::new(0.0, 4.0)).expand(1.0), cr(10.0), with_alpha(Color32::BLACK, 0.35));
+                ui.painter().rect_filled(r, cr(10.0), t.surface);
+                ui.painter().rect_stroke(r, cr(10.0), Stroke::new(1.0, t.stroke), StrokeKind::Inside);
+            };
+            let rect;
+            let mut close = false;
+            if self.procs.menu == 1 {
+                // theme popover: "Choose a theme", search, grouped 2-column theme buttons
+                let w = 384.0_f32.min(screen.width() - 32.0);
+                let h = (screen.height() * 0.55).min(440.0) + 100.0;
+                rect = Rect::from_min_size(Pos2::new((menu_anchor.right() - w).max(screen.left() + 8.0), top), Vec2::new(w, h));
+                shadow(ui, rect);
+                ui.painter().text(Pos2::new(rect.left() + 16.0, rect.top() + 26.0), Align2::LEFT_CENTER, "Choose a theme", bold(14.0), t.text);
+                let search = Rect::from_min_size(Pos2::new(rect.left() + 16.0, rect.top() + 46.0), Vec2::new(w - 32.0, 36.0));
+                widgets::text_input(ui, search, Id::new("theme-search"), &mut self.procs.theme_q, "Find a theme…", &t);
+                let list = Rect::from_min_max(Pos2::new(rect.left() + 16.0, search.bottom() + 12.0), Pos2::new(rect.right() - 12.0, rect.bottom() - 16.0));
+                let q = self.procs.theme_q.trim().to_lowercase();
+                let mut groups: Vec<(String, Vec<&'static str>)> = super::neothemes::GROUPS.iter().map(|(g, n)| (g.to_string(), n.to_vec())).collect();
+                groups.push(("SquirrelDisk".into(), super::theme::squirrel_names()));
+                let mut pick: Option<String> = None;
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list));
+                egui::ScrollArea::vertical().id_salt("theme-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
+                    let cw = list.width() - 14.0;
+                    let mut any = false;
+                    for (g, names) in &groups {
+                        let names: Vec<&str> = names.iter().copied().filter(|n| q.is_empty() || n.to_lowercase().contains(&q)).collect();
+                        if names.is_empty() {
+                            continue;
+                        }
+                        any = true;
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(cw, 24.0), Sense::hover());
+                        ui.painter().text(Pos2::new(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, g, font(12.0), t.text_dim);
+                        for pair in names.chunks(2) {
+                            let (row, _) = ui.allocate_exact_size(Vec2::new(cw, 40.0), Sense::hover());
+                            for (c, name) in pair.iter().enumerate() {
+                                let r = Rect::from_min_size(Pos2::new(row.left() + c as f32 * (cw / 2.0), row.top()), Vec2::new(cw / 2.0 - 2.0, 36.0));
+                                let resp = ui.interact(r, Id::new("theme-btn").with(*name), Sense::click());
+                                let current = *name == t.name;
+                                if current {
+                                    ui.painter().rect_filled(r, cr(8.0), t.surface_hi);
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(r, cr(8.0), with_alpha(t.surface_hi, 0.6));
+                                }
+                                if let Some(th) = self.themes.iter().find(|th| th.name == *name) {
+                                    for (d, col) in [th.accent, th.danger, th.ok].into_iter().enumerate() {
+                                        ui.painter().circle_filled(Pos2::new(r.left() + 14.0 + d as f32 * 10.0, r.center().y), 4.0, col);
+                                    }
+                                }
+                                ui.painter().text(Pos2::new(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, *name, font(12.0), t.text);
+                                if current {
+                                    widgets::draw_icon(ui.painter(), Icon::Check, Rect::from_center_size(Pos2::new(r.right() - 14.0, r.center().y), Vec2::splat(12.0)), t.text);
+                                }
+                                if resp.clicked() {
+                                    pick = Some(name.to_string());
+                                }
+                            }
+                        }
+                        ui.allocate_exact_size(Vec2::new(cw, 12.0), Sense::hover());
+                    }
+                    if !any {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(cw, 48.0), Sense::hover());
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, "No matching themes.", font(13.0), t.text_dim);
+                    }
+                });
+                if let Some(name) = pick {
+                    if let Some(th) = self.themes.iter().find(|th| th.name == name).cloned() {
+                        self.settings.theme = name;
+                        self.settings.save();
+                        self.theme = th;
+                    }
+                    close = true;
+                }
+            } else if self.procs.menu >= 3 {
+                // select-style dropdowns: rows per page (3) and status filter (4)
+                let (anchor, labels, cur): (Rect, Vec<String>, usize) = if self.procs.menu == 3 {
+                    (pp, PER_PAGE.iter().map(|n| format!("{n} per page")).collect(), PER_PAGE.iter().position(|n| *n == self.procs.per_page).unwrap_or(0))
+                } else {
+                    let mut l = vec!["All Statuses".to_string()];
+                    l.extend(statuses.iter().cloned());
+                    let cur = self.procs.status.as_ref().and_then(|s| statuses.iter().position(|x| x == s)).map_or(0, |i| i + 1);
+                    (sp, l, cur)
+                };
+                let w = anchor.width().max(170.0);
+                rect = Rect::from_min_size(Pos2::new(anchor.left(), anchor.bottom() + 4.0), Vec2::new(w, labels.len() as f32 * 32.0 + 8.0));
+                shadow(ui, rect);
+                for (n, label) in labels.iter().enumerate() {
+                    let r = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.top() + 4.0 + n as f32 * 32.0), Vec2::new(w - 8.0, 32.0));
+                    let resp = ui.interact(r, Id::new("dd-item").with(n), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(r, cr(6.0), t.surface_hi);
+                    }
+                    ui.painter().text(Pos2::new(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, label, font(13.5), t.text);
+                    if n == cur {
+                        widgets::draw_icon(ui.painter(), Icon::Check, Rect::from_center_size(Pos2::new(r.right() - 14.0, r.center().y), Vec2::splat(12.0)), t.text);
+                    }
+                    if resp.clicked() {
+                        if self.procs.menu == 3 {
+                            self.procs.per_page = PER_PAGE[n];
+                        } else {
+                            self.procs.status = if n == 0 { None } else { statuses.get(n - 1).cloned() };
+                        }
+                        self.procs.page = 0;
+                        close = true;
+                    }
+                }
+            } else {
+                // more menu: 240px dropdown with icons and shortcut hints
+                let w = 240.0;
+                rect = Rect::from_min_size(Pos2::new((menu_anchor.right() - w).max(screen.left() + 8.0), top), Vec2::new(w, 81.0));
+                shadow(ui, rect);
+                let item = |ui: &mut Ui, y: f32, id: &str, label: &str, icon: Option<Icon>, hint: &str| -> bool {
+                    let r = Rect::from_min_size(Pos2::new(rect.left() + 4.0, y), Vec2::new(w - 8.0, 32.0));
+                    let resp = ui.interact(r, Id::new(id), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(r, cr(6.0), t.surface_hi);
+                    }
+                    let mut x = r.left() + 10.0;
+                    if let Some(ic) = icon {
+                        widgets::draw_icon(ui.painter(), ic, Rect::from_center_size(Pos2::new(x + 8.0, r.center().y), Vec2::splat(16.0)), t.text_dim);
+                        x += 24.0;
+                    }
+                    ui.painter().text(Pos2::new(x, r.center().y), Align2::LEFT_CENTER, label, font(13.5), t.text);
+                    ui.painter().text(Pos2::new(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, hint, font(11.5), t.text_faint);
+                    resp.clicked()
+                };
+                if item(ui, rect.top() + 4.0, "mi-settings", "Settings…", Some(Icon::Gear), if cfg!(target_os = "macos") { "⌘," } else { "Ctrl+," }) {
+                    self.open_modal(super::app::Modal::Settings);
+                    close = true;
+                }
+                let sep = rect.top() + 4.0 + 32.0 + 4.0;
+                ui.painter().line_segment([Pos2::new(rect.left(), sep), Pos2::new(rect.right(), sep)], Stroke::new(1.0, t.stroke));
+                if item(ui, sep + 4.0, "mi-quit", "Quit NeoHtop", None, "") {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            let outside = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| ![rect, theme_r, more_r, sp, pp].iter().any(|r| r.contains(p))));
+            if close || outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.procs.menu = 0;
+            }
+        }
+
+        // ---- process details dialog (the info button)
+        if let Some(pid) = self.procs.details {
+            let row = self.procs.rows.iter().find(|r| r.pid == pid);
+            let w = 560.0_f32.min(screen.width() - 40.0);
+            let scrim = ui.interact(screen, Id::new("details-scrim"), Sense::click_and_drag());
+            ui.painter().rect_filled(screen, 0.0, with_alpha(Color32::BLACK, 0.55));
+            let lines: Vec<(&str, String)> = match row {
+                Some(r) => vec![
+                    ("PID", r.pid.to_string()),
+                    ("Parent PID", r.ppid.map_or("—".into(), |p| p.to_string())),
+                    ("Status", r.status.clone()),
+                    ("CPU", format!("{:.1}%", r.cpu)),
+                    ("Memory (RAM)", fmt_size(r.ram)),
+                    ("Virtual memory", fmt_size(r.virt)),
+                    ("Run time", if r.start == 0 { "—".into() } else { fmt_run(r.run) }),
+                    ("Executable", r.exe.as_ref().map_or("Not available".into(), |e| e.display().to_string())),
+                    ("Command", if r.cmd.is_empty() { "Not available".into() } else { r.cmd.clone() }),
+                ],
+                None => vec![("", "This process is no longer available.".into())],
+            };
+            // lay the rows out first to learn the dialog height (long paths wrap)
+            let label_w = 130.0;
+            let exe = row.and_then(|r| r.exe.as_ref()).map(|e| e.display().to_string());
+            let copyable = |label: &str| label == "Executable" && exe.is_some();
+            let galleys: Vec<_> = lines.iter().map(|(l, v)| ui.painter().layout(v.clone(), egui::FontId::monospace(12.0), t.text, w - 32.0 - label_w - 8.0 - if copyable(l) { 36.0 } else { 0.0 })).collect();
+            let h = 64.0 + galleys.iter().map(|g| g.size().y.max(18.0) + 10.0).sum::<f32>() + 16.0;
+            let rect = Rect::from_center_size(screen.center(), Vec2::new(w, h.min(screen.height() - 40.0)));
+            ui.painter().rect_filled(rect.translate(Vec2::new(0.0, 6.0)).expand(1.0), cr(14.0), with_alpha(Color32::BLACK, 0.4));
+            ui.painter().rect_filled(rect, cr(14.0), t.surface);
+            ui.painter().rect_stroke(rect, cr(14.0), Stroke::new(1.0, t.stroke), StrokeKind::Inside);
+            let title = row.map_or("Process details".to_string(), |r| r.name.clone());
+            let title = widgets::truncate(ui.painter(), &title, &bold(16.0), w - 80.0);
+            ui.painter().text(Pos2::new(rect.left() + 16.0, rect.top() + 28.0), Align2::LEFT_CENTER, title, bold(16.0), t.text);
+            let x = Rect::from_center_size(Pos2::new(rect.right() - 28.0, rect.top() + 28.0), Vec2::splat(28.0));
+            let rx = ui.interact(x, Id::new("details-close"), Sense::click());
+            if rx.hovered() {
+                ui.painter().rect_filled(x, cr(7.0), t.surface_hi);
+            }
+            super::lucide::draw(ui.painter(), Lu::X, x.shrink(8.0), t.text_dim);
+            ui.painter().line_segment([Pos2::new(rect.left(), rect.top() + 56.0), Pos2::new(rect.right(), rect.top() + 56.0)], Stroke::new(1.0, t.stroke));
+            // a very long command line scrolls inside the dialog
+            let body = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 57.0), Pos2::new(rect.right() - 2.0, rect.bottom() - 8.0));
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body));
+            egui::ScrollArea::vertical().id_salt(("details-scroll", pid)).auto_shrink([false, false]).show(&mut inner, |ui| {
+            let (area, _) = ui.allocate_exact_size(Vec2::new(body.width(), h - 57.0 - 8.0), Sense::hover());
+            let mut y = area.top() + 9.0;
+            for ((label, _), g) in lines.iter().zip(galleys) {
+                let hh = g.size().y.max(18.0);
+                ui.painter().text(Pos2::new(rect.left() + 16.0, y + 9.0), Align2::LEFT_CENTER, *label, font(12.5), t.text_dim);
+                ui.painter().galley(Pos2::new(rect.left() + 16.0 + label_w + 8.0, y), g, t.text);
+                if copyable(label) {
+                    let b = Rect::from_center_size(Pos2::new(rect.right() - 30.0, y + 9.0), Vec2::splat(28.0));
+                    let resp = ui.interact(b, Id::new("details-copy"), Sense::click()).on_hover_text("Copy path");
+                    if resp.hovered() {
+                        ui.painter().rect_filled(b, cr(7.0), t.surface_hi);
+                    }
+                    if resp.clicked() {
+                        ui.ctx().copy_text(exe.clone().unwrap_or_default());
+                        self.procs.copied = Some((pid, Instant::now()));
+                    }
+                    // green check for 2 s, then cross-fade back to the copy icon
+                    let check = self.procs.copied.filter(|c| c.0 == pid).map_or(0.0, |c| ((2.5 - c.1.elapsed().as_secs_f32()) / 0.5).clamp(0.0, 1.0));
+                    if check > 0.0 {
+                        ui.ctx().request_repaint();
+                        super::lucide::draw(ui.painter(), Lu::Check, b.shrink(7.0), t.ok.gamma_multiply(check));
+                    }
+                    if check < 1.0 {
+                        super::lucide::draw(ui.painter(), Lu::Copy, b.shrink(7.0), t.text_dim.gamma_multiply(1.0 - check));
+                    }
+                }
+                y += hh + 10.0;
+            }
+            });
+            let outside = scrim.clicked() && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)));
+            if rx.clicked() || outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.procs.details = None;
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn windows_list_covers_protected_processes() {
+        let all = super::nt_processes();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let me = all[&std::process::id()];
+        assert!(me.ram > 0 && me.private > 0 && now - me.start < 3600, "{} {}", me.start, now);
+        // "System": never openable, always there
+        assert!(all[&4].cpu > 0 && all[&4].start > 0);
+    }
+}
