@@ -80,12 +80,12 @@ fn run(batches: &[Batch], permanent: bool, p: &Progress) {
             break;
         }
         // never leave a file without a copy: a kept copy on this machine
-        // must still be there, unchanged in size
+        // must still be there, not edited since the comparison
         let local_keeps: Vec<&Target> = b.keep.iter().filter(|k| k.at == Location::Local).collect();
-        let kept_ok = b.keep.iter().any(|k| k.at != Location::Local) || local_keeps.iter().any(|k| std::fs::metadata(exact(&k.path)).is_ok_and(|m| m.len() == b.size));
+        let kept_ok = b.keep.iter().any(|k| k.at != Location::Local) || local_keeps.iter().any(|k| unchanged(&k.path, b.size, k.mtime));
         if b.keep.is_empty() || !kept_ok {
             let name = b.remove.first().map(|t| t.path.rsplit(['/', '\\']).next().unwrap_or(&t.path).to_string()).unwrap_or_default();
-            p.errors.lock().unwrap().push(format!("{name}: the copy to keep is missing, nothing removed"));
+            p.errors.lock().unwrap().push(format!("{name}: the copy to keep is missing or has changed, nothing removed"));
             p.done.fetch_add(b.remove.len() as u64, Ordering::Relaxed);
             continue;
         }
@@ -197,6 +197,12 @@ mod tests {
         wait(&p);
         assert!(a.exists());
         assert_eq!(p.errors.lock().unwrap().len(), 1);
+        // the kept copy was edited since (same size): the other may be the last good one
+        let mut edited = t(&b);
+        edited.mtime = Some(1);
+        let p = start(vec![Batch { size: 4, remove: vec![t(&a)], keep: vec![edited] }], true);
+        wait(&p);
+        assert!(a.exists());
         // changed since the comparison: left alone
         let mut stale = t(&a);
         stale.mtime = Some(1);

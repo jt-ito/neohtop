@@ -539,14 +539,13 @@ impl App {
         if pv.skip > 0 {
             kids = kids.split_off(pv.skip.min(kids.len()));
         }
-        let total = sunburst::view_size(&t, pv).max(1);
         let title = if pv.node == t.root && pv.skip == 0 { s.title.clone() } else { view_label(&t, pv) };
         let files = t.get(pv.node).files;
         let inner = panel.shrink2(Vec2::new(18.0, 16.0));
 
         // header
         let p = ui.painter().clone();
-        let size_txt = fmt_size(total);
+        let size_txt = fmt_size(sunburst::view_size(&t, pv));
         let sg = p.layout_no_wrap(size_txt.clone(), display(20.0), theme.text);
         let tw = inner.width() - sg.size().x - 14.0;
         let tt = widgets::truncate(&p, &title, &display(18.0), tw);

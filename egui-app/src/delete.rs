@@ -285,6 +285,21 @@ fn remove_entry(path: &Path, md: &std::fs::Metadata) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
+/// Windows refuses to remove read-only folders (any with a custom icon is one).
+fn remove_empty_dir(path: &Path, md: &std::fs::Metadata) -> std::io::Result<()> {
+    let r = std::fs::remove_dir(path);
+    #[cfg(windows)]
+    if r.is_err() && md.permissions().readonly() {
+        let mut perm = md.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(path, perm)?;
+        return std::fs::remove_dir(path);
+    }
+    let _ = md;
+    r
+}
+
 /// Removes a file or directory tree without following symlinks, reporting progress.
 pub fn remove_all(path: &Path, p: &DeleteProgress) -> Result<(), String> {
     let md = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -296,7 +311,7 @@ pub fn remove_all(path: &Path, p: &DeleteProgress) -> Result<(), String> {
             }
             remove_all(&e.path(), p)?;
         }
-        std::fs::remove_dir(path).map_err(|e| format!("{}: {e}", path.display()))
+        remove_empty_dir(path, &md).map_err(|e| format!("{}: {e}", path.display()))
     } else {
         let size = crate::scan::platform::info(&md, path).alloc;
         if let Err(e) = remove_entry(path, &md) {
@@ -470,7 +485,7 @@ pub fn remove_all_secure(path: &Path, p: &DeleteProgress) -> Result<(), String> 
             }
             remove_all_secure(&e.path(), p)?;
         }
-        std::fs::remove_dir(path).map_err(|e| format!("{}: {e}", path.display()))
+        remove_empty_dir(path, &md).map_err(|e| format!("{}: {e}", path.display()))
     } else if md.is_file() {
         shred_file(path, &md, p)
     } else {
@@ -583,6 +598,36 @@ mod tests {
         while !p.finished.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn read_only_items() {
+        let base = fake_dir("ro");
+        let lock = |p: &Path| {
+            let mut m = fs::metadata(p).unwrap().permissions();
+            m.set_readonly(true);
+            fs::set_permissions(p, m).unwrap();
+        };
+        fs::write(base.join("other"), "linked").unwrap();
+        for mode in [Mode::Permanent, Mode::SecureErase] {
+            let d = base.join("d");
+            fs::create_dir_all(d.join("sub")).unwrap();
+            fs::write(d.join("sub/empty"), "").unwrap();
+            fs::write(d.join("sub/full"), "x").unwrap();
+            fs::hard_link(base.join("other"), d.join("sub/link")).unwrap();
+            for n in ["sub/empty", "sub/full", "sub/link", "sub"] {
+                lock(&d.join(n));
+            }
+            let p = start(vec![Item { node: 1, path: d.to_string_lossy().into(), size: 1 }], mode, Source::Local, base.to_string_lossy().into());
+            while !p.finished.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(p.errors.lock().unwrap().is_empty(), "{:?}", p.errors.lock().unwrap());
+            assert!(!d.exists());
+            assert_eq!(fs::read_to_string(base.join("other")).unwrap(), "linked");
+        }
+        fs::remove_dir_all(&base).unwrap();
     }
 
     /// Windows takes "a." for "a", unless told not to.
