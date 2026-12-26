@@ -73,6 +73,13 @@ fn lines(ui: &Ui, chart: Rect, data: &[(f32, [f32; 2])], span: f32, gap: f32, to
 impl App {
     pub fn performance_ui(&mut self, ui: &mut Ui, screen: Rect) {
         let t = self.theme.clone();
+        self.procs.read_hardware();
+        // the temperature, if it was asked for before; with administrator
+        // rights already there is no prompt, so always
+        #[cfg(windows)]
+        if (self.settings.show_cpu_temp || crate::taskmgr::is_elevated()) && self.procs.can_ask_temperature() && matches!(self.procs.temps.state(), crate::cputemp::State::Off) {
+            self.procs.temps.start();
+        }
         let devices = self.procs.devices();
         // a drive or adapter that has gone: back to the processor
         if !devices.iter().any(|d| d.series == self.procs.perf) {
@@ -182,10 +189,8 @@ impl App {
         let show = |v: f32| if percent { format!("{v:.1}%") } else { format!("{}/s", fmt_size(v as u64)) };
         let c = color(&series, &t);
         let mut facts = self.procs.facts(&series);
-        // a short pane keeps the graph and drops the figures
-        if rect.height() - 94.0 - (facts.len().div_ceil(4) as f32 * 46.0) < 90.0 {
-            facts.clear();
-        }
+        // a short pane keeps the graph, and only the first rows of figures
+        facts.truncate(((rect.height() - 94.0 - 90.0) / 46.0).max(0.0) as usize * 4);
         let facts_h = facts.len().div_ceil(4) as f32 * 46.0;
         let chart = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 60.0), Pos2::new(rect.right() - 74.0, (rect.bottom() - facts_h - 34.0).max(rect.top() + 110.0)));
         ui.painter().rect_filled(chart, cr(6.0), with_alpha(t.surface, 0.6));
@@ -235,6 +240,23 @@ impl App {
         for (i, (label, value)) in facts.iter().enumerate() {
             let at = Pos2::new(rect.left() + (i % 4) as f32 * col, chart.bottom() + 36.0 + (i / 4) as f32 * 46.0);
             ui.painter().text(at, Align2::LEFT_CENTER, *label, font(11.5), t.text_dim);
+            // the processor's temperature takes a driver and permission: on request
+            if value.is_empty() {
+                use crate::cputemp::State;
+                let b = Rect::from_min_size(at + Vec2::new(0.0, 8.0), Vec2::new(90.0, 24.0));
+                let (text, tip) = match self.procs.temps.state() {
+                    State::Off => ("Show", "Needs administrator permission. Uses the PawnIO driver.".to_string()),
+                    State::Failed(e) => ("Try again", e),
+                    State::Asking => ("Waiting…", "Approve the Windows prompt. It may be flashing on the taskbar.".to_string()),
+                    State::On(_) => ("Reading…", "The first reading is on its way.".to_string()),
+                };
+                if super::procs::pill(ui, b, Id::new("perf-temps"), text, &t, false).on_hover_text(tip).clicked() && matches!(text, "Show" | "Try again") {
+                    self.procs.temps.start();
+                    self.settings.show_cpu_temp = true;
+                    self.settings.save();
+                }
+                continue;
+            }
             let value = widgets::truncate(ui.painter(), value, &bold(15.0), col - 10.0);
             ui.painter().text(at + Vec2::new(0.0, 19.0), Align2::LEFT_CENTER, value, bold(15.0), t.text);
         }

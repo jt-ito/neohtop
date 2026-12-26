@@ -76,6 +76,9 @@ mod nvidia {
     }
 }
 
+#[cfg(windows)]
+pub use other::values as pdh_values;
+
 /// Windows: the performance counters behind Task Manager's own GPU figures.
 #[cfg(windows)]
 mod other {
@@ -177,36 +180,36 @@ mod other {
                 ok.then_some(c)
             }
         }
+    }
 
-        /// A counter's current values by name (lower case).
-        fn values(&self, counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
-            let (mut size, mut n) = (0u32, 0u32);
-            let mut buf: Vec<u64> = Vec::new();
-            // the list may grow between two calls
-            for _ in 0..4 {
-                // SAFETY: the buffer is `size` bytes long and aligned for the items.
-                let st = unsafe { PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, &mut size, &mut n, if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr().cast() }) };
-                match st {
-                    0 if !buf.is_empty() => {
-                        // SAFETY: PDH filled `n` items, whose names lie in the same buffer.
-                        return unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(), n as usize) }
-                            .iter()
-                            .filter(|i| i.FmtValue.CStatus <= 1)
-                            .map(|i| unsafe {
-                                let len = (0..512).take_while(|k| *i.szName.add(*k) != 0).count();
-                                (String::from_utf16_lossy(std::slice::from_raw_parts(i.szName, len)).to_lowercase(), i.FmtValue.Anonymous.doubleValue)
-                            })
-                            .collect();
-                    }
-                    PDH_MORE_DATA => {
-                        size += 4096;
-                        buf = vec![0; size as usize / 8 + 1];
-                    }
-                    _ => break,
+    /// A counter's current values by name (lower case).
+    pub fn values(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
+        let (mut size, mut n) = (0u32, 0u32);
+        let mut buf: Vec<u64> = Vec::new();
+        // the list may grow between two calls
+        for _ in 0..4 {
+            // SAFETY: the buffer is `size` bytes long and aligned for the items.
+            let st = unsafe { PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, &mut size, &mut n, if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr().cast() }) };
+            match st {
+                0 if !buf.is_empty() => {
+                    // SAFETY: PDH filled `n` items, whose names lie in the same buffer.
+                    return unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(), n as usize) }
+                        .iter()
+                        .filter(|i| i.FmtValue.CStatus <= 1)
+                        .map(|i| unsafe {
+                            let len = (0..512).take_while(|k| *i.szName.add(*k) != 0).count();
+                            (String::from_utf16_lossy(std::slice::from_raw_parts(i.szName, len)).to_lowercase(), i.FmtValue.Anonymous.doubleValue)
+                        })
+                        .collect();
                 }
+                PDH_MORE_DATA => {
+                    size += 4096;
+                    buf = vec![0; size as usize / 8 + 1];
+                }
+                _ => break,
             }
-            Vec::new()
         }
+        Vec::new()
     }
 
     /// Asks in the background: opening the counters can take half a second.
@@ -255,7 +258,7 @@ mod other {
                 self.gpu = None; // e.g. the driver was replaced
                 return Vec::new();
             }
-            let (load, dedicated, shared) = (c.values(c.load), c.values(c.dedicated), c.values(c.shared));
+            let (load, dedicated, shared) = (values(c.load), values(c.dedicated), values(c.shared));
             adapters
                 .iter()
                 .filter(|a| !(skip_nvidia && a.nvidia))

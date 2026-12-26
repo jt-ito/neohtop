@@ -131,6 +131,30 @@ mod imp {
     }
 
     /// Task Manager runs at high priority so it still responds when the CPU is saturated; do the same.
+    /// Whether this program already has administrator rights.
+    pub fn is_elevated() -> bool {
+        // SAFETY: a plain question.
+        unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+    }
+
+    /// Starts this program again with administrator rights and the same
+    /// arguments (UAC prompt). False if that did not happen.
+    pub fn relaunch_elevated() -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        // quoted by Windows' rules: a backslash before the closing quote is doubled
+        let args: Vec<String> = std::env::args_os().skip(1).map(|a| {
+            let a = a.to_string_lossy().into_owned();
+            let slashes = a.len() - a.trim_end_matches('\\').len();
+            format!("\"{a}{}\"", "\\".repeat(slashes))
+        }).collect();
+        let (verb, exe, args) = (wide("runas".as_ref()), wide(exe.as_os_str()), wide(args.join(" ").as_ref()));
+        // SAFETY: null-terminated strings; above 32 means it started.
+        unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), exe.as_ptr(), args.as_ptr(), std::ptr::null(), 1) as usize > 32 }
+    }
+
     pub fn raise_priority() {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS};
         unsafe {
@@ -152,11 +176,22 @@ mod imp {
 
     /// Run `neohtop <flag> <value>` as administrator and wait for it. Callers verify the outcome.
     pub fn elevate(flag: &str, value: &str) -> Result<(), String> {
+        run_as(flag, value, true)
+    }
+
+    /// The same, but only starts it: for a helper that stays.
+    pub fn launch_elevated(flag: &str, value: &str) -> Result<(), String> {
+        run_as(flag, value, false)
+    }
+
+    fn run_as(flag: &str, value: &str, wait: bool) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let quoted = exe.display().to_string().replace('\'', "''");
+        // not waiting: no exit code yet, which PowerShell takes as 0
+        let wait = if wait { "-Wait" } else { "" };
         let script = format!(
-            "try {{ $p = Start-Process -FilePath '{quoted}' -ArgumentList '{flag}','{value}' -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode }} catch {{ exit 1223 }}"
+            "try {{ $p = Start-Process -FilePath '{quoted}' -ArgumentList '{flag}','{value}' -Verb RunAs {wait} -PassThru -ErrorAction Stop; exit $p.ExitCode }} catch {{ exit 1223 }}"
         );
         let status = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
@@ -291,7 +326,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::elevate;
+pub use imp::{elevate, is_elevated, launch_elevated, relaunch_elevated};
 pub use imp::{elevated_main, focus_existing, raise_priority, run_elevated};
 
 /// What currently replaces Task Manager.

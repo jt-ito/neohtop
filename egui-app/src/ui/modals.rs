@@ -319,6 +319,16 @@ impl App {
                 }
                 y += 50.0;
 
+                if cfg!(windows) {
+                    let p = ui.painter();
+                    p.text(Pos2::new(x0, y + 12.0), Align2::LEFT_CENTER, "Run as administrator", bold(13.5), theme.text);
+                    let sub = widgets::truncate(p, "One prompt when NeoHtop opens, from next time. Turns off drag and drop", &font(11.5), w - 60.0);
+                    p.text(Pos2::new(x0, y + 30.0), Align2::LEFT_CENTER, sub, font(11.5), theme.text_dim);
+                    let tgl = Rect::from_center_size(Pos2::new(x0 + w - 22.0, y + 22.0), Vec2::new(44.0, 26.0));
+                    widgets::toggle(ui, tgl, Id::new("set-admin"), &mut s.run_as_admin, &theme);
+                    y += 50.0;
+                }
+
                 // Windows only: open NeoHtop instead of Task Manager (off by default, asks twice)
                 if cfg!(windows) {
                     use crate::taskmgr::State;

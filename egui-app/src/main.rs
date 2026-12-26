@@ -16,6 +16,8 @@ mod settings;
 mod tree;
 
 #[cfg(feature = "gui")]
+mod cputemp;
+#[cfg(feature = "gui")]
 mod disks;
 #[cfg(feature = "gui")]
 mod gpu;
@@ -24,6 +26,8 @@ mod priority;
 #[cfg(feature = "gui")]
 mod startup;
 mod dupes;
+#[cfg(feature = "gui")]
+mod hardware;
 #[cfg(feature = "gui")]
 mod i18n;
 #[cfg(feature = "gui")]
@@ -57,6 +61,11 @@ fn main() {
     #[cfg(windows)]
     if args.first().is_some_and(|a| a == "--mft") {
         std::process::exit(scan::mft::elevated_main(args.get(1).map(|s| s.as_str())));
+    }
+    // Elevated helper that reads the processor's temperature.
+    #[cfg(feature = "gui")]
+    if args.first().is_some_and(|a| a == "--temps") {
+        std::process::exit(cputemp::elevated_main(args.get(1).map(|s| s.as_str())));
     }
     // Elevated child of a switch in the Startup tab.
     #[cfg(feature = "gui")]
@@ -173,6 +182,12 @@ fn run_gui(folder: Option<std::path::PathBuf>, via_taskmgr: bool) {
     use eframe::egui;
     // Like Task Manager itself: a second launch just brings the open window forward.
     if via_taskmgr && taskmgr::focus_existing() {
+        return;
+    }
+    // "Run as administrator": hand over to an elevated copy. If the prompt is
+    // refused, carry on without the rights.
+    #[cfg(windows)]
+    if settings::Settings::load().run_as_admin && !scan::demo::enabled() && !taskmgr::is_elevated() && taskmgr::relaunch_elevated() {
         return;
     }
     if via_taskmgr {

@@ -69,6 +69,10 @@ pub struct Settings {
     /// Startup tab: what it was last sorted by ("name", "on" or "used").
     pub startup_sort: String,
     pub startup_reverse: bool,
+    /// Windows: ask for administrator rights when the app opens.
+    pub run_as_admin: bool,
+    /// The processor's temperature was asked for: read it from the start.
+    pub show_cpu_temp: bool,
 }
 
 impl Default for Settings {
@@ -90,6 +94,8 @@ impl Default for Settings {
             group_apps: true,
             startup_sort: "name".into(),
             startup_reverse: false,
+            run_as_admin: false,
+            show_cpu_temp: false,
         }
     }
 }

@@ -174,8 +174,15 @@ pub struct Procs {
     pub perf: Series,
     /// A second graph shown under the first, when the space is split.
     pub perf_below: Option<Series>,
-    /// The processor's temperature, where the system tells (Linux).
+    /// The processor's temperature, where it can be had.
     cpu_temp: Option<f32>,
+    /// What Task Manager also says about each part, read while the Performance
+    /// tab is open.
+    hw: crate::hardware::Hardware,
+    hw_snap: crate::hardware::Snapshot,
+    hw_at: Option<Instant>,
+    /// Windows: the elevated reader, once asked for.
+    pub temps: crate::cputemp::CpuTemp,
     pub graph_min: u64,
     pub gpus: Vec<crate::gpu::GpuDevice>,
     io: Disks,
@@ -305,6 +312,10 @@ impl Default for Procs {
             perf: Series::Cpu,
             perf_below: None,
             cpu_temp: None,
+            temps: Default::default(),
+            hw: Default::default(),
+            hw_snap: Default::default(),
+            hw_at: None,
             graph_min: 5,
             gpus: Vec::new(),
             io: Disks::new(),
@@ -404,8 +415,28 @@ fn degrees(c: f32) -> String {
     format!("{c:.0} °C")
 }
 
-/// The processor's temperature, from the sensor its driver offers. Windows has
-/// no such thing without a kernel driver of one's own, so there is none there.
+/// An invented computer's details, for `MARKETING_DEMO`.
+fn demo_hardware() -> crate::hardware::Snapshot {
+    use crate::hardware::{Part, Snapshot};
+    let facts = |f: &[(&'static str, &str)]| f.iter().map(|(a, b)| (*a, b.to_string())).collect::<Vec<_>>();
+    let part = |kind: &str, model: &str, f: &[(&'static str, &str)]| Part { kind: kind.into(), model: model.into(), facts: facts(f) };
+    let disk = |mount: &str, kind: &str, model: &str, number: &str, system: &str| {
+        (mount.to_string(), part(kind, model, &[("Active time", "3%"), ("Response time", "0.4 ms"), ("Type", kind), ("Disk number", number), ("System disk", system), ("Page file", system)]))
+    };
+    let gpu = |name: &str, kind: &str| (name.to_string(), part(kind, name, &[("3D", "41%"), ("Copy", "2%"), ("Video encode", "0%"), ("Video decode", "6%"), ("Type", kind), ("Driver version", "1.0.0")]));
+    let net = |name: &str, kind: &str, model: &str, address: &str| (name.to_string(), part(kind, model, &[("Connection type", kind), ("Link speed", "1 Gbps"), ("IPv4 address", address)]));
+    Snapshot {
+        cpu: facts(&[("Speed", "3.80 GHz"), ("Base speed", "3.20 GHz"), ("Sockets", "1"), ("Cores", "8"), ("Virtualization", "Enabled"), ("L1 cache", "640 KB"), ("L2 cache", "4.0 MB"), ("L3 cache", "16.0 MB"), ("Threads", "2140"), ("Handles", "68204")]),
+        memory: facts(&[("Speed", "3600 MT/s"), ("Slots used", "2 of 4"), ("Form factor", "DIMM"), ("Committed", "21.0 GB of 36.8 GB"), ("Cached", "9.6 GB")]),
+        memory_kind: "DDR4".into(),
+        disks: [disk("C:\\", "NVMe SSD", "Demo Flash 1TB", "0", "Yes"), disk("D:\\", "SATA SSD", "Demo Solid 2TB", "1", "No"), disk("E:\\", "USB HDD", "Demo Portable 4TB", "2", "No")].into(),
+        nets: [net("Ethernet", "Ethernet", "Demo Gigabit Adapter", "192.0.2.10"), net("Wi-Fi", "Wi-Fi", "Demo Wireless Adapter", "192.0.2.11")].into(),
+        gpus: [gpu("Demo Graphics", "Dedicated"), gpu("Demo Integrated Graphics", "Integrated")].into(),
+    }
+}
+
+/// The processor's temperature, from the sensor Linux offers. Windows needs a
+/// driver for it: see [`crate::cputemp`].
 fn cpu_temperature() -> Option<f32> {
     if !cfg!(target_os = "linux") {
         return None;
@@ -470,7 +501,10 @@ impl Procs {
             (d.mount_point().to_string_lossy().into_owned(), d.usage().read_bytes as f64 * per, d.usage().written_bytes as f64 * per)
         }).collect();
         self.gpus = self.gpu_mon.collect();
-        self.cpu_temp = cpu_temperature();
+        self.cpu_temp = match self.temps.state() {
+            crate::cputemp::State::On(c) => Some(c),
+            _ => cpu_temperature(),
+        };
         let la = System::load_average();
         self.load = [la.one, la.five, la.fifteen];
         self.record(self.at);
@@ -523,6 +557,20 @@ impl Procs {
         self.hist.iter().skip(self.hist.len().saturating_sub(HIST)).filter_map(|h| h.v.iter().find(|x| x.0 == *s).map(|x| x.1[0])).collect()
     }
 
+    /// Whether to offer reading the processor's temperature.
+    pub fn can_ask_temperature(&self) -> bool {
+        !crate::scan::demo::enabled() && crate::cputemp::available() && self.sys.cpus().first().is_some_and(|c| c.vendor_id() == "GenuineIntel")
+    }
+
+    /// Asks for the hardware's details again, once for each set of readings.
+    pub fn read_hardware(&mut self) {
+        if self.hw_at == Some(self.at) {
+            return;
+        }
+        self.hw_at = Some(self.at);
+        self.hw_snap = if crate::scan::demo::enabled() { demo_hardware() } else { self.hw.collect(self.drives.iter().map(|d| d.mount.clone()).collect()) };
+    }
+
     /// How many seconds of history there are.
     pub fn recorded(&self) -> f32 {
         self.hist.front().map_or(0.0, |s| s.at.elapsed().as_secs_f32())
@@ -570,15 +618,19 @@ impl Procs {
         let cpu = if crate::scan::demo::enabled() { "Demo Processor".into() } else { self.sys.cpus().first().map_or_else(String::new, |c| c.brand().trim().to_string()) };
         let mut v = vec![
             Device { series: Series::Cpu, title: "CPU".into(), name: cpu, value: format!("{:.0}%", self.cpu_total) + &self.cpu_temp.map_or_else(String::new, |c| format!(" · {}", degrees(c))) },
-            Device { series: Series::Mem, title: "Memory".into(), name: format!("{} in all", fmt_size(self.mem_total)), value: format!("{} ({:.0}%)", fmt_size(self.mem_used), pct(self.mem_used, self.mem_total)) },
+            Device { series: Series::Mem, title: "Memory".into(), name: format!("{} {}", fmt_size(self.mem_total), if self.hw_snap.memory_kind.is_empty() { "in all" } else { &self.hw_snap.memory_kind }), value: format!("{} ({:.0}%)", fmt_size(self.mem_used), pct(self.mem_used, self.mem_total)) },
         ];
         for d in &self.drives {
             let (read, write) = self.io_of(&d.mount);
             let title = if cfg!(windows) { format!("Disk {}", d.mount.trim_end_matches('\\')) } else { d.name.clone() };
-            v.push(Device { series: Series::Disk(d.mount.clone()), title, name: d.name.clone(), value: format!("{} · {:.0}% full", rate(read + write), d.used_frac() * 100.0) });
+            let part = self.hw_snap.disks.get(&d.mount);
+            let title = part.filter(|p| !p.kind.is_empty()).map_or(title.clone(), |p| format!("{title} · {}", p.kind));
+            let name = part.filter(|p| !p.model.is_empty()).map_or(d.name.clone(), |p| format!("{} · {}", p.model, d.name));
+            v.push(Device { series: Series::Disk(d.mount.clone()), title, name, value: format!("{} · {:.0}% full", rate(read + write), d.used_frac() * 100.0) });
         }
         for (name, rx, tx, real) in &self.adapters {
             let kind = if *real { "Network adapter" } else { "Virtual adapter, not counted in the total" };
+            let kind = self.hw_snap.nets.get(name).filter(|p| !p.model.is_empty()).map_or(kind, |p| p.model.as_str());
             v.push(Device { series: Series::Net(name.clone()), title: name.clone(), name: kind.into(), value: format!("↓ {}  ↑ {}", rate(*rx), rate(*tx)) });
         }
         if self.adapters.is_empty() {
@@ -586,7 +638,8 @@ impl Procs {
         }
         for (i, g) in self.gpus.iter().enumerate() {
             let title = if self.gpus.len() > 1 { format!("GPU {}", i + 1) } else { "GPU".into() };
-            v.push(Device { series: Series::Gpu(i), title, name: g.name.clone(), value: g.utilization.map_or("No load reading".into(), |u| format!("{u:.0}%")) + &g.temp.map_or_else(String::new, |c| format!(" · {}", degrees(c))) });
+            let name = self.hw_snap.gpus.get(&g.name).map_or(g.name.clone(), |p| format!("{} · {}", g.name, p.kind));
+            v.push(Device { series: Series::Gpu(i), title, name, value: g.utilization.map_or("No load reading".into(), |u| format!("{u:.0}%")) + &g.temp.map_or_else(String::new, |c| format!(" · {}", degrees(c))) });
         }
         v
     }
@@ -595,8 +648,32 @@ impl Procs {
         self.drive_io.iter().find(|d| d.0 == mount).map_or((0.0, 0.0), |d| (d.1, d.2))
     }
 
-    /// The figures below a Performance graph.
+    /// The figures below a Performance graph: ours, then what Windows adds.
     pub fn facts(&self, s: &Series) -> Vec<(&'static str, String)> {
+        let hw = &self.hw_snap;
+        let more = match s {
+            Series::Cpu => Some(&hw.cpu),
+            Series::Mem => Some(&hw.memory),
+            Series::Disk(mount) => hw.disks.get(mount).map(|p| &p.facts),
+            Series::Net(name) => hw.nets.get(name).map(|p| &p.facts),
+            Series::Gpu(i) => self.gpus.get(*i).and_then(|g| hw.gpus.get(&g.name)).map(|p| &p.facts),
+        };
+        let mut v = self.own_facts(s);
+        if let Some(more) = more {
+            // said better there
+            v.retain(|f| !more.iter().any(|m| m.0 == f.0 || (m.0 == "Dedicated memory" && matches!(f.0, "Memory in use" | "Memory in all"))));
+            v.extend(more.iter().cloned());
+        }
+        // second, beside the load; without a value it is offered as a button
+        if *s == Series::Cpu {
+            if let Some(c) = self.cpu_temp.map(degrees).or_else(|| self.can_ask_temperature().then(String::new)) {
+                v.insert(1, ("Temperature", c));
+            }
+        }
+        v
+    }
+
+    fn own_facts(&self, s: &Series) -> Vec<(&'static str, String)> {
         match s {
             Series::Cpu => [
                 ("Utilization", format!("{:.1}%", self.cpu_total)),
@@ -606,7 +683,6 @@ impl Procs {
                 ("Uptime", fmt_uptime(if crate::scan::demo::enabled() { 5 * 3600 + 12 * 60 } else { System::uptime() })),
             ]
             .into_iter()
-            .chain(self.cpu_temp.map(|c| ("Temperature", degrees(c))))
             .collect(),
             Series::Mem => vec![
                 ("In use", fmt_size(self.mem_used)),
