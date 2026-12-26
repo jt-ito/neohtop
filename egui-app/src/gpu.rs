@@ -9,7 +9,10 @@ pub struct GpuDevice {
     pub mem_total: Option<u64>,
 }
 
-/// NVIDIA if there is one, otherwise the system's main GPU.
+/// How many GPUs are shown.
+pub const MAX: usize = 4;
+
+/// Every GPU: NVIDIA cards first, then the others (built into the processor included).
 #[derive(Default)]
 pub struct Monitor {
     #[cfg(any(windows, target_os = "linux"))]
@@ -18,12 +21,16 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn collect(&mut self) -> Option<GpuDevice> {
+    pub fn collect(&mut self) -> Vec<GpuDevice> {
         #[cfg(any(windows, target_os = "linux"))]
-        if let Some(g) = self.nvidia.collect() {
-            return Some(g);
-        }
-        self.other.collect()
+        let mut all = self.nvidia.collect();
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let mut all = Vec::new();
+        // the system also lists NVIDIA cards: leave those out if their driver already answered
+        let others = self.other.collect(!all.is_empty());
+        all.extend(others);
+        all.truncate(MAX);
+        all
     }
 }
 
@@ -40,18 +47,18 @@ mod nvidia {
     }
 
     impl Nvidia {
-        pub fn collect(&mut self) -> Option<GpuDevice> {
+        pub fn collect(&mut self) -> Vec<GpuDevice> {
             // NVML is loaded at runtime; retry every 30s if the driver is absent.
             if self.lib.is_none() && self.tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                 self.tried = Some(Instant::now());
                 self.lib = Nvml::init().ok();
             }
-            let nvml = self.lib.as_ref()?;
+            let Some(nvml) = self.lib.as_ref() else { return Vec::new() };
             let Ok(count) = nvml.device_count() else {
                 self.lib = None;
-                return None;
+                return Vec::new();
             };
-            (0..count.min(8)).find_map(|i| {
+            (0..count.min(8)).filter_map(|i| {
                 let d = nvml.device_by_index(i).ok()?;
                 let mem = d.memory_info().ok();
                 Some(GpuDevice {
@@ -61,6 +68,7 @@ mod nvidia {
                     mem_total: mem.as_ref().map(|m| m.total).filter(|v| *v > 0),
                 })
             })
+            .collect()
         }
     }
 }
@@ -88,32 +96,39 @@ mod other {
         /// Its own memory, or for a GPU built into the processor what it may borrow.
         total: u64,
         shared: bool,
+        nvidia: bool,
     }
 
-    /// The real GPU with the most memory of its own.
-    fn main_adapter() -> Option<Adapter> {
+    /// Every real GPU, those with memory of their own first.
+    fn adapters() -> Option<Vec<Adapter>> {
         // SAFETY: plain calls on COM objects the wrapper owns.
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-            let best = (0..16)
+            let mut all: Vec<Adapter> = (0..16)
                 .map_while(|i| factory.EnumAdapters1(i).ok())
                 .filter_map(|a| a.GetDesc1().ok())
                 .filter(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
-                .max_by_key(|d| d.DedicatedVideoMemory)?;
-            let shared = best.DedicatedVideoMemory < 512 << 20;
-            Some(Adapter {
-                name: String::from_utf16_lossy(&best.Description).trim_end_matches('\0').trim().to_string(),
-                luid: format!("luid_0x{:08x}_0x{:08x}", best.AdapterLuid.HighPart, best.AdapterLuid.LowPart),
-                total: if shared { best.SharedSystemMemory } else { best.DedicatedVideoMemory } as u64,
-                shared,
-            })
+                .map(|d| {
+                    let shared = d.DedicatedVideoMemory < 512 << 20;
+                    Adapter {
+                        name: String::from_utf16_lossy(&d.Description).trim_end_matches('\0').trim().to_string(),
+                        luid: format!("luid_0x{:08x}_0x{:08x}", d.AdapterLuid.HighPart, d.AdapterLuid.LowPart),
+                        total: if shared { d.SharedSystemMemory } else { d.DedicatedVideoMemory } as u64,
+                        shared,
+                        nvidia: d.VendorId == 0x10DE,
+                    }
+                })
+                .collect();
+            all.sort_by_key(|a| (a.shared, std::cmp::Reverse(a.total)));
+            Some(all)
         }
     }
 
     struct Counters {
         query: PDH_HQUERY,
         load: PDH_HCOUNTER,
-        memory: PDH_HCOUNTER,
+        dedicated: PDH_HCOUNTER,
+        shared: PDH_HCOUNTER,
     }
 
     impl Drop for Counters {
@@ -124,18 +139,17 @@ mod other {
     }
 
     impl Counters {
-        fn new(shared: bool) -> Option<Counters> {
+        fn new() -> Option<Counters> {
             let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-            let mut c = Counters { query: std::ptr::null_mut(), load: std::ptr::null_mut(), memory: std::ptr::null_mut() };
+            let mut c = Counters { query: std::ptr::null_mut(), load: std::ptr::null_mut(), dedicated: std::ptr::null_mut(), shared: std::ptr::null_mut() };
             // SAFETY: valid null-terminated strings and out-pointers.
             unsafe {
                 if PdhOpenQueryW(std::ptr::null(), 0, &mut c.query) != 0 {
                     std::mem::forget(c);
                     return None;
                 }
-                let memory = if shared { r"\GPU Adapter Memory(*)\Shared Usage" } else { r"\GPU Adapter Memory(*)\Dedicated Usage" };
-                let ok = PdhAddEnglishCounterW(c.query, wide(r"\GPU Engine(*)\Utilization Percentage").as_ptr(), 0, &mut c.load) == 0
-                    && PdhAddEnglishCounterW(c.query, wide(memory).as_ptr(), 0, &mut c.memory) == 0;
+                let add = |path: &str, counter: &mut PDH_HCOUNTER| PdhAddEnglishCounterW(c.query, wide(path).as_ptr(), 0, counter) == 0;
+                let ok = add(r"\GPU Engine(*)\Utilization Percentage", &mut c.load) && add(r"\GPU Adapter Memory(*)\Dedicated Usage", &mut c.dedicated) && add(r"\GPU Adapter Memory(*)\Shared Usage", &mut c.shared);
                 ok.then_some(c)
             }
         }
@@ -174,56 +188,65 @@ mod other {
     /// Asks in the background: opening the counters can take half a second.
     #[derive(Default)]
     pub struct Other {
-        ask: Option<mpsc::Sender<()>>,
-        last: Arc<Mutex<Option<GpuDevice>>>,
+        ask: Option<mpsc::Sender<bool>>,
+        last: Arc<Mutex<Vec<GpuDevice>>>,
     }
 
     impl Other {
         /// The latest answer, while the next one is on its way.
-        pub fn collect(&mut self) -> Option<GpuDevice> {
+        pub fn collect(&mut self, skip_nvidia: bool) -> Vec<GpuDevice> {
             let ask = self.ask.get_or_insert_with(|| {
                 let (tx, rx) = mpsc::channel();
                 let last = self.last.clone();
                 std::thread::spawn(move || {
                     let mut reader = Reader::default();
-                    while rx.recv().is_ok() {
+                    while let Ok(skip) = rx.recv() {
                         while rx.try_recv().is_ok() {} // one answer for all that wait
-                        let gpu = reader.collect();
-                        *last.lock().unwrap() = gpu;
+                        let gpus = reader.collect(skip);
+                        *last.lock().unwrap() = gpus;
                     }
                 });
                 tx
             });
-            let _ = ask.send(());
+            let _ = ask.send(skip_nvidia);
             self.last.lock().unwrap().clone()
         }
     }
 
     #[derive(Default)]
     pub struct Reader {
-        gpu: Option<(Adapter, Counters)>,
+        gpu: Option<(Vec<Adapter>, Counters)>,
         tried: Option<Instant>,
     }
 
     impl Reader {
-        pub fn collect(&mut self) -> Option<GpuDevice> {
+        pub fn collect(&mut self, skip_nvidia: bool) -> Vec<GpuDevice> {
             if self.gpu.is_none() && self.tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                 self.tried = Some(Instant::now());
-                self.gpu = main_adapter().and_then(|a| Counters::new(a.shared).map(|c| (a, c)));
+                self.gpu = adapters().zip(Counters::new());
             }
-            let (a, c) = self.gpu.as_ref()?;
+            let Some((adapters, c)) = self.gpu.as_ref() else { return Vec::new() };
             // SAFETY: the query is open.
             if unsafe { PdhCollectQueryData(c.query) } != 0 {
                 self.gpu = None; // e.g. the driver was replaced
-                return None;
+                return Vec::new();
             }
-            let memory: Vec<(String, f64)> = c.values(c.memory).into_iter().filter(|(n, _)| n.contains(&a.luid)).collect();
-            Some(GpuDevice {
-                name: a.name.clone(),
-                utilization: busiest(&c.values(c.load), &a.luid),
-                mem_used: (!memory.is_empty()).then(|| memory.iter().map(|m| m.1).sum::<f64>() as u64),
-                mem_total: Some(a.total).filter(|t| *t > 0),
-            })
+            let (load, dedicated, shared) = (c.values(c.load), c.values(c.dedicated), c.values(c.shared));
+            adapters
+                .iter()
+                .filter(|a| !(skip_nvidia && a.nvidia))
+                .filter_map(|a| {
+                    let memory: Vec<f64> = if a.shared { &shared } else { &dedicated }.iter().filter(|(n, _)| n.contains(&a.luid)).map(|m| m.1).collect();
+                    let utilization = busiest(&load, &a.luid);
+                    // no counters at all: a second listing of a card, e.g. for a virtual screen
+                    (utilization.is_some() || !memory.is_empty()).then(|| GpuDevice {
+                        name: a.name.clone(),
+                        utilization,
+                        mem_used: (!memory.is_empty()).then(|| memory.iter().sum::<f64>() as u64),
+                        mem_total: Some(a.total).filter(|t| *t > 0),
+                    })
+                })
+                .collect()
         }
     }
 
@@ -249,17 +272,17 @@ mod other {
     pub struct Other;
 
     impl Other {
-        pub fn collect(&mut self) -> Option<GpuDevice> {
+        pub fn collect(&mut self, _: bool) -> Vec<GpuDevice> {
             read(Path::new("/sys/class/drm"))
         }
     }
 
-    pub fn read(drm: &Path) -> Option<GpuDevice> {
-        let cards = std::fs::read_dir(drm).ok()?.flatten().filter(|e| {
+    pub fn read(drm: &Path) -> Vec<GpuDevice> {
+        let cards = std::fs::read_dir(drm).into_iter().flatten().flatten().filter(|e| {
             // "card0", not its outputs "card0-DP-1"
             e.file_name().to_str().and_then(|n| n.strip_prefix("card")).is_some_and(|n| n.parse::<u32>().is_ok())
         });
-        cards
+        let mut all: Vec<GpuDevice> = cards
             .filter_map(|e| {
                 let dir = e.path().join("device");
                 let text = |f: &str| std::fs::read_to_string(dir.join(f)).ok().map(|s| s.trim().to_string());
@@ -276,7 +299,10 @@ mod other {
                     mem_total: number("mem_info_vram_total").filter(|v| *v > 0),
                 })
             })
-            .max_by_key(|g| g.mem_total)
+            .collect();
+        // the card with the most memory first; the order folders are listed in isn't fixed
+        all.sort_by(|a, b| b.mem_total.cmp(&a.mem_total).then(a.name.cmp(&b.name)));
+        all
     }
 }
 
@@ -288,18 +314,18 @@ mod other {
 
     #[derive(Default)]
     pub struct Other {
-        last: Arc<Mutex<Option<GpuDevice>>>,
+        last: Arc<Mutex<Vec<GpuDevice>>>,
     }
 
     impl Other {
-        pub fn collect(&mut self) -> Option<GpuDevice> {
+        pub fn collect(&mut self, _: bool) -> Vec<GpuDevice> {
             // one question at a time: the thread holds the other reference
             if Arc::strong_count(&self.last) == 1 {
                 let last = self.last.clone();
                 std::thread::spawn(move || {
                     let out = std::process::Command::new("/usr/sbin/ioreg").args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"]).output();
-                    let gpu = out.ok().and_then(|o| super::from_ioreg(&String::from_utf8_lossy(&o.stdout)));
-                    *last.lock().unwrap() = gpu;
+                    let gpus = out.ok().map(|o| super::from_ioreg(&String::from_utf8_lossy(&o.stdout)));
+                    *last.lock().unwrap() = gpus.unwrap_or_default();
                 });
             }
             self.last.lock().unwrap().clone()
@@ -308,7 +334,13 @@ mod other {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn from_ioreg(text: &str) -> Option<GpuDevice> {
+fn from_ioreg(text: &str) -> Vec<GpuDevice> {
+    // one "+-o" entry per GPU
+    text.split("+-o ").filter_map(ioreg_entry).collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn ioreg_entry(text: &str) -> Option<GpuDevice> {
     let after = |key: &str| text.split_once(key).map(|(_, rest)| rest);
     let number = |key: &str| -> Option<u64> {
         let digits: String = after(key)?.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -334,9 +366,10 @@ mod tests {
       "model" = "Apple M1"
       "PerformanceStatistics" = {"In use system memory"=436207616,"Device Utilization %"=37,"Renderer Utilization %"=30}
     }"#;
-        let g = from_ioreg(text).unwrap();
+        let g = &from_ioreg(text)[0];
         assert_eq!((g.name.as_str(), g.utilization, g.mem_used), ("Apple M1", Some(37.0), Some(436207616)));
-        assert!(from_ioreg("").is_none());
+        assert_eq!(from_ioreg(&format!("{text}\n{text}")).len(), 2);
+        assert!(from_ioreg("").is_empty());
     }
 
     #[cfg(windows)]
@@ -356,7 +389,7 @@ mod tests {
         let (mut n, mut o) = (nvidia::Nvidia::default(), other::Other::default());
         for _ in 0..5 {
             let t = std::time::Instant::now();
-            let g = o.collect();
+            let g = o.collect(false);
             println!("{:?} in {:?}\n  driver: {:?}", g, t.elapsed(), n.collect());
             std::thread::sleep(std::time::Duration::from_millis(1000));
         }
@@ -372,9 +405,13 @@ mod tests {
         for (f, v) in [("vendor", "0x1002\n"), ("gpu_busy_percent", "42\n"), ("mem_info_vram_used", "1000\n"), ("mem_info_vram_total", "8000\n")] {
             std::fs::write(dev.join(f), v).unwrap();
         }
+        // a second one, built into the processor
+        std::fs::create_dir_all(dir.join("card0/device")).unwrap();
+        std::fs::write(dir.join("card0/device/vendor"), "0x8086\n").unwrap();
         let g = other::read(&dir);
         std::fs::remove_dir_all(&dir).unwrap();
-        let g = g.unwrap();
+        assert_eq!((g.len(), g[1].name.as_str(), g[1].utilization), (2, "Intel graphics", None));
+        let g = &g[0];
         assert_eq!((g.name.as_str(), g.utilization, g.mem_used, g.mem_total), ("AMD graphics", Some(42.0), Some(1000), Some(8000)));
     }
 }

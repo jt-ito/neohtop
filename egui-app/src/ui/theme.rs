@@ -287,6 +287,12 @@ pub fn with_alpha(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * c.a() as f32) as u8)
 }
 
+/// Text and icons on a solid colour: white, or dark where the colour is too bright for it.
+pub fn ink_on(bg: Color32) -> Color32 {
+    let luma = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
+    if luma > 140.0 { Color32::from_rgb(0x1a, 0x12, 0x27) } else { Color32::WHITE }
+}
+
 pub fn lighten(c: Color32, amount: f32) -> Color32 {
     let (h, s, l) = to_hsl(c);
     from_hsl(h, s, l + amount)

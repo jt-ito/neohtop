@@ -172,12 +172,12 @@ impl Tree {
         id
     }
 
-    /// Adds the "Hidden space" item to the root: `size` bytes the volume
+    /// Adds the "Hidden space" item to `under` (a volume's node): `size` bytes the volume
     /// reports as used that no scanned file accounts for. `parts` are the
     /// pieces of it that can be named, largest first as far as they fit; what
     /// is left goes to [`HIDDEN_REST`].
-    pub fn add_hidden(&mut self, size: u64, mut parts: Vec<(String, u64)>) -> u32 {
-        let id = self.add_child(self.root, HIDDEN, Kind::Hidden, 0, 0);
+    pub fn add_hidden(&mut self, under: u32, size: u64, mut parts: Vec<(String, u64)>) -> u32 {
+        let id = self.add_child(under, HIDDEN, Kind::Hidden, 0, 0);
         parts.sort_by(|a, b| b.1.cmp(&a.1));
         let mut left = size;
         for (name, bytes) in parts {
@@ -267,7 +267,7 @@ impl Tree {
     pub fn path(&self, id: u32) -> String {
         let mut s = self.root_path.clone();
         for p in self.rel_components(id) {
-            if !s.ends_with(self.sep) && !s.ends_with(':') {
+            if !s.is_empty() && !s.ends_with(self.sep) && !s.ends_with(':') {
                 s.push(self.sep);
             }
             s.push_str(p);
@@ -305,12 +305,19 @@ impl Tree {
     /// Finds the node for a full path. Returns the deepest existing node and
     /// whether it is an exact match.
     pub fn find_path(&self, path: &str) -> (u32, bool) {
-        let root = self.root_path.trim_end_matches(self.sep);
-        let rest = if let Some(r) = path.strip_prefix(root) { r } else { return (NONE, false) };
-        if !rest.is_empty() && !rest.starts_with(self.sep) && !root.is_empty() {
-            return (NONE, false);
-        }
-        let mut cur = self.root;
+        let (mut cur, rest) = if self.root_path.is_empty() {
+            // several drives: the first step is a whole mount point, separators and all
+            let under = |name: &str| path.strip_prefix(name).is_some_and(|r| r.is_empty() || name.ends_with(self.sep) || r.starts_with(self.sep));
+            let Some(drive) = self.children(self.root).filter(|c| under(&self.get(*c).name)).max_by_key(|c| self.get(*c).name.len()) else { return (NONE, false) };
+            (drive, &path[self.get(drive).name.len()..])
+        } else {
+            let root = self.root_path.trim_end_matches(self.sep);
+            let rest = if let Some(r) = path.strip_prefix(root) { r } else { return (NONE, false) };
+            if !rest.is_empty() && !rest.starts_with(self.sep) && !root.is_empty() {
+                return (NONE, false);
+            }
+            (self.root, rest)
+        };
         for comp in rest.split(self.sep).filter(|c| !c.is_empty()) {
             match self.find_child(cur, comp) {
                 Some(c) => cur = c,
@@ -415,7 +422,7 @@ mod tests {
         let mut t = Tree::new("/r", "r", Source::Local);
         t.add_child_sized(0, "file", Kind::File, 10, 1);
         // parts that fit are named, the too big one is left out, the rest is unnamed
-        let h = t.add_hidden(100, vec![("small".into(), 20), ("too big".into(), 500), ("big".into(), 50), ("nothing".into(), 0)]);
+        let h = t.add_hidden(0, 100, vec![("small".into(), 20), ("too big".into(), 500), ("big".into(), 50), ("nothing".into(), 0)]);
         assert_eq!((t.get(0).size, t.get(h).size, t.get(h).files), (110, 100, 0));
         let parts: Vec<(String, u64)> = t.sorted_children(h).iter().map(|&c| (t.get(c).name.to_string(), t.get(c).size)).collect();
         assert_eq!(parts, [("big".to_string(), 50), (HIDDEN_REST.to_string(), 30), ("small".to_string(), 20)]);
@@ -445,6 +452,22 @@ mod tests {
         assert_eq!(t.path(b), "/r/a/b");
         assert_eq!(t.find_path("/r/a/b"), (b, true));
         assert_eq!(t.find_path("/r/a/x"), (a, false));
+    }
+
+    #[test]
+    fn several_drives_under_one_root() {
+        let mut t = Tree::new("", "All drives", Source::Local);
+        let s = std::path::MAIN_SEPARATOR;
+        let (c, d) = (format!("C:{s}"), format!("D:{s}"));
+        let cn = t.add_child(0, &c, Kind::Dir, 0, 0);
+        let dn = t.add_child(0, &d, Kind::Dir, 0, 0);
+        let f = t.add_child(dn, "f", Kind::Dir, 0, 0);
+        assert_eq!((t.path(cn), t.path(f)), (c.clone(), format!("{d}f")));
+        assert_eq!(t.find_path(&format!("{d}f")), (f, true));
+        assert_eq!(t.find_path(&c), (cn, true));
+        assert_eq!(t.find_path("E:"), (NONE, false));
+        // a whole drive is never up for deletion
+        assert!(!cfg!(windows) || crate::safety::Rules::current().check_local(&t.path(cn)).is_forbidden());
     }
 
     #[test]

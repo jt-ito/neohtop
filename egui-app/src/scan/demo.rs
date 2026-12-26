@@ -122,7 +122,7 @@ impl Builder {
 fn startup_disk(name: &str) -> Tree {
     let mut t = startup_disk_files(name);
     let volume = |name: &str, gb: u64| (format!("{name}{}", crate::tree::HIDDEN_VOLUME_SUFFIX), gb * GB);
-    t.add_hidden(HIDDEN, vec![volume("Preboot", 5), volume("VM", 3), volume("Recovery", 1)]);
+    t.add_hidden(t.root, HIDDEN, vec![volume("Preboot", 5), volume("VM", 3), volume("Recovery", 1)]);
     t
 }
 

@@ -98,7 +98,7 @@ mod imp {
     pub fn program(command: &str) -> Option<PathBuf> {
         let c = expand(command.trim());
         if let Some(q) = c.strip_prefix('"') {
-            return Some(PathBuf::from(q.split('"').next()?)).filter(|p| p.is_file());
+            return Some(PathBuf::from(q.split('"').next()?)).filter(|p| p.is_absolute() && p.is_file());
         }
         let ends = c.char_indices().filter(|(_, ch)| *ch == ' ').map(|(i, _)| i).chain([c.len()]);
         ends.map(|i| PathBuf::from(&c[..i])).find(|p| p.is_absolute() && p.is_file())
@@ -237,6 +237,7 @@ mod imp {
             assert_eq!(program(&format!("{e} --quiet")), Some(exe.clone()));
             assert_eq!(program(&format!("{} /x", e.replace(&std::env::var("TEMP").unwrap(), "%TEMP%"))), Some(exe.clone()));
             assert_eq!(program("nothing.exe"), None);
+            assert_eq!(program("\"Cargo.toml\""), None, "relative to the current folder");
             std::fs::remove_dir_all(&dir).unwrap();
             assert_eq!(expand("100% %NOPE% é"), "100% %NOPE% é");
         }

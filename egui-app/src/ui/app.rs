@@ -24,6 +24,8 @@ pub enum Target {
     Folder(PathBuf),
     Ssh { host: String, path: String },
     Rclone(String),
+    /// Every drive at once; each drive on its own stays the usual way.
+    AllDrives(Vec<Volume>),
 }
 
 impl Target {
@@ -33,11 +35,13 @@ impl Target {
             Target::Folder(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned()),
             Target::Ssh { host, path } => format!("{host}:{path}"),
             Target::Rclone(r) => r.clone(),
+            Target::AllDrives(_) => "All drives".into(),
         }
     }
     pub fn same_place(&self, other: &Target) -> bool {
         match (self, other) {
             (Target::Volume(a), Target::Volume(b)) => a.mount == b.mount,
+            (Target::AllDrives(_), Target::AllDrives(_)) => true,
             _ => self == other,
         }
     }
@@ -96,7 +100,14 @@ impl Session {
             Target::Folder(p) => scan::local::start(p.clone(), target.title()),
             Target::Ssh { host, path } => scan::remote::start_ssh(host.clone(), path.clone()),
             Target::Rclone(r) => scan::remote::start_rclone(r.clone()),
+            // ponytail: the folder watcher follows one folder, so this view updates on rescan only
+            Target::AllDrives(v) => scan::local::start_all(v.iter().map(|v| v.mount.clone()).collect(), target.title()),
         };
+        Session::with(target, handle)
+    }
+
+    /// A session showing a scan that is already under way (or done).
+    pub fn with(target: Target, handle: scan::ScanHandle) -> Session {
         let root = View::node(0);
         Session {
             title: target.title(),
@@ -228,6 +239,7 @@ pub enum Screen {
     Dupes,
     Processes,
     Startup,
+    Performance,
 }
 
 pub struct DeleteItem {
@@ -302,6 +314,9 @@ pub struct App {
     pub screen: Screen,
     pub procs: super::procs::Procs,
     pub startup: super::startup::Startup,
+    pub disk_list: super::types::DiskList,
+    /// The fast scan of a drive that is being waited for.
+    pub fast: Option<(Target, scan::ScanHandle)>,
     pub sessions: Vec<Session>,
     pub volumes: Vec<Volume>,
     pub volumes_at: Instant,
@@ -507,6 +522,8 @@ impl App {
             screen: Screen::Processes,
             procs: Default::default(),
             startup: Default::default(),
+            disk_list: Default::default(),
+            fast: None,
             sessions: Vec::new(),
             volumes: disks::list(),
             volumes_at: Instant::now(),
@@ -571,7 +588,7 @@ impl App {
             let due = |every: u64, d: &DockState| d.last.is_none_or(|l| now.duration_since(l).as_millis() as u64 >= every);
             let focus = match self.screen {
                 Screen::Session(i) => self.sessions.get(i).filter(|s| s.is_scanning()),
-                Screen::Home | Screen::Dupes | Screen::Processes | Screen::Startup => None,
+                Screen::Home | Screen::Dupes | Screen::Processes | Screen::Startup | Screen::Performance => None,
             };
             let scanning = focus.or_else(|| self.sessions.iter().find(|s| s.is_scanning()));
             let frame = if let Some(s) = scanning {
@@ -730,6 +747,43 @@ impl App {
         self.sfx(Sfx::Blip);
     }
 
+    /// Opens a drive with the fast scan from the start. Windows asks for
+    /// administrator rights; the files appear all at once when it is done.
+    #[cfg(windows)]
+    pub fn start_fast(&mut self, v: Volume) {
+        let handle = scan::mft::start(v.mount.clone(), v.name.clone());
+        let mut s = Session::with(Target::Volume(v), handle);
+        if self.settings.watch_fs {
+            s.watch = FsWatch::new(std::path::Path::new(&s.tree.read().unwrap().root_path.clone()));
+        }
+        self.sessions.push(s);
+        self.screen = Screen::Session(self.sessions.len() - 1);
+        self.sfx(Sfx::Blip);
+    }
+
+    /// Puts a finished fast scan in the place of the drive's normal one.
+    fn poll_fast(&mut self) {
+        if !self.fast.as_ref().is_some_and(|f| f.1.progress.is_done()) {
+            return;
+        }
+        let Some((target, handle)) = self.fast.take() else { return };
+        if let Some(e) = handle.progress.error.lock().unwrap().clone() {
+            self.toasts.push(format!("Fast scan: {e}"), self.theme.danger);
+            return;
+        }
+        // closed while waiting, or being deleted from: leave it alone
+        let Some(i) = self.sessions.iter().position(|s| s.target.same_place(&target) && s.delete.is_none()) else { return };
+        self.sessions[i].progress.cancel.store(true, Ordering::Relaxed);
+        let mut s = Session::with(target, handle);
+        if self.settings.watch_fs {
+            s.watch = FsWatch::new(std::path::Path::new(&s.tree.read().unwrap().root_path.clone()));
+        }
+        self.sessions[i] = s;
+        self.ctx_menu = None;
+        self.drag = None;
+        self.sfx(Sfx::Success);
+    }
+
     pub fn cancel_session(&mut self, i: usize) {
         if let Some(s) = self.sessions.get(i) {
             s.progress.cancel.store(true, Ordering::Relaxed);
@@ -768,6 +822,16 @@ impl App {
             // scan finished?
             if !s.was_done && s.progress.is_done() {
                 s.was_done = true;
+                // a fast scan puts a new tree in place of the half-way one: what
+                // was being looked at is no longer at the same number
+                if s.progress.share.load(Ordering::Relaxed) > 0 {
+                    s.view = View::node(0);
+                    s.panel_view = s.view;
+                    s.back.clear();
+                    s.fwd.clear();
+                    s.collector.clear();
+                    (s.selected, s.list_hover) = (None, None);
+                }
                 if let Some(e) = s.progress.error.lock().unwrap().clone() {
                     if let (Target::Ssh { host, path }, true) = (&s.target, scan::remote::is_auth_error(&e)) {
                         auth_needed = Some((host.clone(), path.clone()));
@@ -894,6 +958,13 @@ fn apply_fs_changes(tree: &SharedTree, paths: Vec<PathBuf>) {
 }
 
 impl eframe::App for App {
+    /// Readings are taken on every tab, and when minimised, so the graphs have no holes.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.procs.grouped = self.settings.group_apps;
+        self.procs.tick();
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         #[cfg(target_os = "macos")]
@@ -921,6 +992,7 @@ impl eframe::App for App {
         self.marks.clear();
         self.debug_hooks(&ctx);
         self.poll_sessions();
+        self.poll_fast();
         self.poll_taskmgr();
         #[cfg(unix)]
         self.publish_scans();
@@ -949,6 +1021,10 @@ impl eframe::App for App {
             }
             Screen::Dupes => self.dupes_ui(ui, screen),
             Screen::Processes => self.procs_ui(ui, screen),
+            Screen::Performance => {
+                self.performance_ui(ui, screen);
+                self.header_bar(ui, screen);
+            }
             Screen::Startup => {
                 self.startup_ui(ui, screen);
                 self.header_bar(ui, screen);
@@ -1012,7 +1088,7 @@ impl eframe::App for App {
             || match self.screen {
                 Screen::Session(i) => self.sessions.get(i).is_some_and(|s| if self.settings.chart_style == "treemap" { !s.treemap.settled } else { !s.anim.settled }),
                 Screen::Home => false,
-                Screen::Processes | Screen::Startup => false,
+                Screen::Processes | Screen::Startup | Screen::Performance => false,
                 Screen::Dupes => self.dupes.as_ref().is_some_and(|d| d.is_scanning()),
             };
         if animating || (self.settings.shader_fx && matches!(self.screen, Screen::Session(_))) {

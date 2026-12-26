@@ -562,6 +562,8 @@ impl DupesUi {
 /// The place a scan target becomes on this screen.
 pub fn place_for(t: &Target) -> Place {
     match t {
+        // offered on the Disks page only, never while picking places to compare
+        t @ Target::AllDrives(_) => Place { kind: PlaceKind::Disk, label: t.title(), path: String::new(), spec: None },
         Target::Volume(v) => Place { kind: PlaceKind::Disk, label: v.name.clone(), path: v.mount.clone(), spec: Some(Spec::Local(v.mount.clone().into())) },
         Target::Folder(p) => Place {
             kind: PlaceKind::Folder,
@@ -1038,11 +1040,11 @@ impl App {
                 let hh = ui.ctx().animate_bool_with_time(id, resp.hovered(), 0.08);
                 let p = ui.painter();
                 p.rect_filled(rr, cr(8.0), with_alpha(theme.accent, 0.85 * hh));
-                widgets::draw_icon(p, *icon, Rect::from_center_size(Pos2::new(rr.left() + 20.0, rr.center().y), Vec2::splat(16.0)), lerp_color(theme.accent, Color32::WHITE, hh));
+                widgets::draw_icon(p, *icon, Rect::from_center_size(Pos2::new(rr.left() + 20.0, rr.center().y), Vec2::splat(16.0)), lerp_color(theme.accent, super::theme::ink_on(theme.accent), hh));
                 let t = widgets::truncate(p, title, &bold(13.0), rr.width() - 52.0);
-                p.text(Pos2::new(rr.left() + 42.0, rr.top() + 14.0), Align2::LEFT_CENTER, t, bold(13.0), lerp_color(theme.text, Color32::WHITE, hh));
+                p.text(Pos2::new(rr.left() + 42.0, rr.top() + 14.0), Align2::LEFT_CENTER, t, bold(13.0), lerp_color(theme.text, super::theme::ink_on(theme.accent), hh));
                 let st = widgets::truncate(p, sub, &font(11.5), rr.width() - 52.0);
-                p.text(Pos2::new(rr.left() + 42.0, rr.top() + 31.0), Align2::LEFT_CENTER, st, font(11.5), lerp_color(theme.text_dim, Color32::WHITE, hh));
+                p.text(Pos2::new(rr.left() + 42.0, rr.top() + 31.0), Align2::LEFT_CENTER, st, font(11.5), lerp_color(theme.text_dim, super::theme::ink_on(theme.accent), hh));
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }

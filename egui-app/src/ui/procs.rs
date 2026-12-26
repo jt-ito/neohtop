@@ -8,13 +8,13 @@ use crate::tree::fmt_size;
 use eframe::egui::{self, Align2, Color32, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-use sysinfo::{Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{DiskRefreshKind, Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub const HEADER_H: f32 = 48.0;
 /// Width of the minimise / maximise / close buttons at the top right.
 pub const CAPTION_W: f32 = if cfg!(target_os = "macos") { 0.0 } else { 138.0 };
 /// Width of a tab.
-const TAB_W: f32 = 92.0;
+const TAB_W: f32 = 94.0;
 const TOOLBAR_H: f32 = 56.0;
 const ROW_H: f32 = 36.0;
 const CARDS_H: f32 = 240.0;
@@ -65,7 +65,7 @@ impl Row {
     fn core(&self) -> bool {
         const CORE: &[&str] = &[
             "system", "registry", "memory compression", "secure system", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe", "svchost.exe", "explorer.exe",
-            "userinit.exe", "sihost.exe", "dwm.exe", "systemd", "init", "launchd", "kernel_task", "windowserver", "loginwindow", "gnome-shell", "gnome-session-binary", "gdm3", "xorg", "plasmashell", "kwin_wayland",
+            "userinit.exe", "sihost.exe", "dwm.exe", "systemd", "init", "launchd", "kernel_task", "windowserver", "loginwindow", "gnome-shell", "gnome-session-binary", "gnome-session-b", "gdm3", "xorg", "plasmashell", "kwin_wayland",
         ];
         self.pid <= 4 || CORE.contains(&self.name.to_lowercase().as_str())
     }
@@ -96,10 +96,45 @@ pub enum End {
     App(String),
 }
 
-/// One reading of the graphs: processor, memory, GPU (%), received and sent (bytes/s).
+/// The next step of a row on its way to a new place: quick at first, settled in about a fifth of a second.
+pub(super) fn glide(from: f32, to: f32, dt: f32) -> f32 {
+    let y = to + (from - to) * (-24.0 * dt).exp();
+    if (y - to).abs() < 2.0 { to } else { y }
+}
+
+/// Something with a history of its own.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Series {
+    Cpu,
+    Mem,
+    /// A drive, by where it is mounted.
+    Disk(String),
+    /// An adapter, by name; no name: all physical ones together.
+    Net(String),
+    Gpu(usize),
+}
+
+/// One reading: per series a percentage, or bytes received / sent, or read / written.
 pub struct Sample {
     pub at: Instant,
-    pub v: [f32; 5],
+    v: Vec<(Series, [f32; 2])>,
+}
+
+/// The next of 1, 2, 5, 10 … 1000 (of a KB, MB …): a graph's height then stays
+/// put while its highest speed changes a little.
+fn round_up(v: f32) -> f32 {
+    let unit = 1024f32.powi((v.log2() / 10.0).floor() as i32);
+    [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0].iter().map(|s| s * unit).find(|s| *s >= v).unwrap_or(1024.0 * unit)
+}
+
+/// A line of the Performance tab's list.
+pub struct Device {
+    pub series: Series,
+    pub title: String,
+    /// What it is.
+    pub name: String,
+    /// What it is doing now.
+    pub value: String,
 }
 
 pub struct Procs {
@@ -112,18 +147,27 @@ pub struct Procs {
     pub mem_used: u64,
     pub disk_total: u64,
     pub disk_used: u64,
+    /// The drives the two figures add up.
+    drives: Vec<crate::disks::Volume>,
     disk_at: Instant,
     /// The last hour of readings.
     pub hist: VecDeque<Sample>,
-    /// Card shown as a large graph (its place in [`Sample::v`]), and the minutes it covers.
-    pub graph: Option<usize>,
+    /// What the Performance tab shows, and the minutes its graph covers.
+    pub perf: Series,
     pub graph_min: u64,
-    pub gpu: Option<crate::gpu::GpuDevice>,
+    pub gpus: Vec<crate::gpu::GpuDevice>,
+    io: Disks,
+    /// Each drive: mount point, read and written (bytes/s).
+    drive_io: Vec<(String, f64, f64)>,
     gpu_mon: crate::gpu::Monitor,
     nets: Networks,
     net_at: Instant,
     pub net_rx: f64,
     pub net_tx: f64,
+    /// Each adapter that has carried anything: name, received and sent (bytes/s), physical; busiest first.
+    adapters: Vec<(String, f64, f64, bool)>,
+    /// Names of the physical adapters.
+    physical: std::collections::HashSet<String>,
     pub load: [f64; 3],
     pub search: String,
     last_search: String,
@@ -136,6 +180,9 @@ pub struct Procs {
     /// What awaits a second click to be ended, and since when.
     pub confirm: Option<(End, Instant)>,
     pub grouped: bool,
+    /// Where each line of the table was last drawn (by pid, and whether it's an app's line).
+    slide: std::collections::HashMap<(u32, bool), f32>,
+    slid_at: Instant,
     /// Apps whose processes are shown.
     open: std::collections::HashSet<String>,
     /// The right-click menu: where, on what, and that process's priority.
@@ -228,16 +275,21 @@ impl Default for Procs {
             mem_used: 0,
             disk_total: 0,
             disk_used: 0,
+            drives: Vec::new(),
             disk_at: Instant::now() - Duration::from_secs(60),
             hist: VecDeque::new(),
-            graph: None,
+            perf: Series::Cpu,
             graph_min: 5,
-            gpu: None,
+            gpus: Vec::new(),
+            io: Disks::new(),
+            drive_io: Vec::new(),
             gpu_mon: Default::default(),
             nets: Networks::new_with_refreshed_list(),
             net_at: Instant::now(),
             net_rx: 0.0,
             net_tx: 0.0,
+            adapters: Vec::new(),
+            physical: Default::default(),
             load: [0.0; 3],
             search: String::new(),
             last_search: String::new(),
@@ -249,6 +301,8 @@ impl Default for Procs {
             pinned: Vec::new(),
             confirm: None,
             grouped: true,
+            slide: Default::default(),
+            slid_at: Instant::now(),
             open: Default::default(),
             ctx: None,
             io_at: None,
@@ -338,7 +392,7 @@ impl Procs {
         self.sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_cpu().with_memory().with_disk_usage().with_exe(UpdateKind::OnlyIfNotSet).with_cmd(UpdateKind::OnlyIfNotSet),
+            ProcessRefreshKind::nothing().without_tasks().with_cpu().with_memory().with_disk_usage().with_exe(UpdateKind::OnlyIfNotSet).with_cmd(UpdateKind::OnlyIfNotSet),
         );
         self.cores = self.sys.cpus().iter().map(|c| c.cpu_usage()).collect();
         self.cpu_total = self.sys.global_cpu_usage();
@@ -347,18 +401,27 @@ impl Procs {
         let el = self.net_at.elapsed().as_secs_f64().max(0.001);
         self.net_at = Instant::now();
         self.nets.refresh(true);
-        let (rx, tx) = self.nets.iter().fold((0u64, 0u64), |a, (_, n)| (a.0 + n.received(), a.1 + n.transmitted()));
-        self.net_rx = rx as f64 / el;
-        self.net_tx = tx as f64 / el;
-        self.gpu = self.gpu_mon.collect();
+        if self.disk_at.elapsed() > Duration::from_secs(10) {
+            self.physical = physical_adapters(self.nets.iter().map(|n| n.0.as_str()));
+        }
+        let mut used: Vec<_> = self.nets.iter().filter(|(name, n)| n.total_received() + n.total_transmitted() > 0 && !loopback(name)).collect();
+        used.sort_by_key(|(name, n)| (std::cmp::Reverse(n.total_received() + n.total_transmitted()), name.to_string()));
+        self.adapters = used.into_iter().map(|(name, n)| (name.clone(), n.received() as f64 / el, n.transmitted() as f64 / el, self.physical.contains(name))).collect();
+        (self.net_rx, self.net_tx) = total(&self.adapters);
+        // a drive's first reading is everything since start-up, not a speed
+        let known: Vec<_> = self.io.list().iter().map(|d| d.mount_point().to_path_buf()).collect();
+        self.io.refresh_specifics(true, DiskRefreshKind::nothing().with_io_usage());
+        self.drive_io = self.io.list().iter().map(|d| {
+            let per = if known.iter().any(|k| k == d.mount_point()) { el.recip() } else { 0.0 };
+            (d.mount_point().to_string_lossy().into_owned(), d.usage().read_bytes as f64 * per, d.usage().written_bytes as f64 * per)
+        }).collect();
+        self.gpus = self.gpu_mon.collect();
         let la = System::load_average();
         self.load = [la.one, la.five, la.fifteen];
         self.record(self.at);
         if self.disk_at.elapsed() > Duration::from_secs(10) {
             self.disk_at = Instant::now();
-            let disks = Disks::new_with_refreshed_list();
-            self.disk_total = disks.list().iter().map(|d| d.total_space()).sum();
-            self.disk_used = self.disk_total - disks.list().iter().map(|d| d.available_space()).sum::<u64>().min(self.disk_total);
+            self.read_drives();
         }
         // sysinfo reports 100% per core; Task Manager (Windows) shows share of the whole CPU.
         let scale = if cfg!(windows) { self.cores.len().max(1) as f32 } else { 1.0 };
@@ -390,16 +453,138 @@ impl Procs {
 
     fn record(&mut self, at: Instant) {
         let mem = if self.mem_total > 0 { self.mem_used as f32 / self.mem_total as f32 * 100.0 } else { 0.0 };
-        let gpu = self.gpu.as_ref().and_then(|g| g.utilization).unwrap_or(0.0);
-        self.hist.push_back(Sample { at, v: [self.cpu_total, mem, gpu, self.net_rx as f32, self.net_tx as f32] });
+        let mut v = vec![(Series::Cpu, [self.cpu_total, 0.0]), (Series::Mem, [mem, 0.0]), (Series::Net(String::new()), [self.net_rx as f32, self.net_tx as f32])];
+        v.extend(self.adapters.iter().map(|a| (Series::Net(a.0.clone()), [a.1 as f32, a.2 as f32])));
+        v.extend(self.drive_io.iter().map(|d| (Series::Disk(d.0.clone()), [d.1 as f32, d.2 as f32])));
+        v.extend(self.gpus.iter().enumerate().filter_map(|(i, g)| Some((Series::Gpu(i), [g.utilization?, 0.0]))));
+        self.hist.push_back(Sample { at, v });
         while self.hist.front().is_some_and(|s| at.duration_since(s.at) > Duration::from_secs(3600)) {
             self.hist.pop_front();
         }
     }
 
     /// The readings a card's small graph shows.
-    fn recent(&self, k: usize) -> Vec<f32> {
-        self.hist.iter().skip(self.hist.len().saturating_sub(HIST)).map(|s| s.v[k]).collect()
+    fn recent(&self, s: &Series) -> Vec<f32> {
+        self.hist.iter().skip(self.hist.len().saturating_sub(HIST)).filter_map(|h| h.v.iter().find(|x| x.0 == *s).map(|x| x.1[0])).collect()
+    }
+
+    /// Where a graph's right edge is, and how far that is behind the clock. It
+    /// runs a little late, so the next reading slides in from outside instead of
+    /// popping up; paused, it stands on the last one.
+    pub fn graph_edge(&self) -> (Instant, f32) {
+        let now = Instant::now();
+        match self.hist.back() {
+            Some(last) if self.paused => (last.at, 0.0),
+            _ => {
+                // a reading can be a repaint (500 ms) late
+                let late = Duration::from_millis(self.interval_ms + 600);
+                (now.checked_sub(late).unwrap_or(now), late.as_secs_f32())
+            }
+        }
+    }
+
+    /// A series around the last `span` seconds before `edge`: (seconds before it,
+    /// values), oldest first. Includes a little beyond both ends, to be clipped.
+    pub fn history(&self, s: &Series, span: f32, edge: Instant) -> Vec<(f32, [f32; 2])> {
+        let reach = span + (self.interval_ms as f32 / 250.0).max(10.0);
+        self.hist
+            .iter()
+            .filter_map(|h| {
+                let ago = if edge >= h.at { edge.duration_since(h.at).as_secs_f32() } else { -h.at.duration_since(edge).as_secs_f32() };
+                (ago <= reach).then(|| h.v.iter().find(|x| x.0 == *s).map(|x| (ago, x.1)))?
+            })
+            .collect()
+    }
+
+    /// The top of a graph: 100%, or a bit above the highest speed.
+    pub fn scale(&self, s: &Series, data: &[(f32, [f32; 2])]) -> f32 {
+        match s {
+            Series::Net(_) | Series::Disk(_) => round_up((data.iter().map(|d| d.1[0].max(d.1[1])).fold(0.0, f32::max) * 1.15).max(1024.0)),
+            _ => 100.0,
+        }
+    }
+
+    /// Everything the Performance tab lists.
+    pub fn devices(&self) -> Vec<Device> {
+        let pct = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 * 100.0 } else { 0.0 };
+        let cpu = if crate::scan::demo::enabled() { "Demo Processor".into() } else { self.sys.cpus().first().map_or_else(String::new, |c| c.brand().trim().to_string()) };
+        let mut v = vec![
+            Device { series: Series::Cpu, title: "CPU".into(), name: cpu, value: format!("{:.0}%", self.cpu_total) },
+            Device { series: Series::Mem, title: "Memory".into(), name: format!("{} in all", fmt_size(self.mem_total)), value: format!("{} ({:.0}%)", fmt_size(self.mem_used), pct(self.mem_used, self.mem_total)) },
+        ];
+        for d in &self.drives {
+            let (read, write) = self.io_of(&d.mount);
+            let title = if cfg!(windows) { format!("Disk {}", d.mount.trim_end_matches('\\')) } else { d.name.clone() };
+            v.push(Device { series: Series::Disk(d.mount.clone()), title, name: d.name.clone(), value: format!("{} · {:.0}% full", rate(read + write), d.used_frac() * 100.0) });
+        }
+        for (name, rx, tx, real) in &self.adapters {
+            let kind = if *real { "Network adapter" } else { "Virtual adapter, not counted in the total" };
+            v.push(Device { series: Series::Net(name.clone()), title: name.clone(), name: kind.into(), value: format!("↓ {}  ↑ {}", rate(*rx), rate(*tx)) });
+        }
+        if self.adapters.is_empty() {
+            v.push(Device { series: Series::Net(String::new()), title: "Network".into(), name: "All adapters".into(), value: format!("↓ {}  ↑ {}", rate(self.net_rx), rate(self.net_tx)) });
+        }
+        for (i, g) in self.gpus.iter().enumerate() {
+            let title = if self.gpus.len() > 1 { format!("GPU {}", i + 1) } else { "GPU".into() };
+            v.push(Device { series: Series::Gpu(i), title, name: g.name.clone(), value: g.utilization.map_or("No load reading".into(), |u| format!("{u:.0}%")) });
+        }
+        v
+    }
+
+    fn io_of(&self, mount: &str) -> (f64, f64) {
+        self.drive_io.iter().find(|d| d.0 == mount).map_or((0.0, 0.0), |d| (d.1, d.2))
+    }
+
+    /// The figures below a Performance graph.
+    pub fn facts(&self, s: &Series) -> Vec<(&'static str, String)> {
+        match s {
+            Series::Cpu => vec![
+                ("Utilization", format!("{:.1}%", self.cpu_total)),
+                ("Logical processors", self.cores.len().to_string()),
+                ("Processes", self.rows.len().to_string()),
+                ("Busiest processor", format!("{:.0}%", self.cores.iter().copied().fold(0.0, f32::max))),
+                ("Uptime", fmt_uptime(if crate::scan::demo::enabled() { 5 * 3600 + 12 * 60 } else { System::uptime() })),
+            ],
+            Series::Mem => vec![
+                ("In use", fmt_size(self.mem_used)),
+                ("Available", fmt_size(self.mem_total.saturating_sub(self.mem_used))),
+                ("Installed and usable", fmt_size(self.mem_total)),
+                ("Swap in use", format!("{} of {}", fmt_size(self.sys.used_swap()), fmt_size(self.sys.total_swap()))),
+            ],
+            Series::Disk(mount) => {
+                let (read, write) = self.io_of(mount);
+                let mut v = vec![("Read speed", rate(read)), ("Write speed (orange)", rate(write))];
+                if let Some(d) = self.drives.iter().find(|d| d.mount == *mount) {
+                    v.extend([("Capacity", fmt_size(d.total)), ("Free", fmt_size(d.available)), ("Used", fmt_size(d.used())), ("File system", d.fs.clone()), ("Removable", if d.removable { "Yes" } else { "No" }.into())]);
+                }
+                v
+            }
+            Series::Net(name) => {
+                let a = self.adapters.iter().find(|a| a.0 == *name);
+                let (rx, tx) = a.map_or((self.net_rx, self.net_tx), |a| (a.1, a.2));
+                let mut v = vec![("Receiving", rate(rx)), ("Sending (orange)", rate(tx))];
+                if let Some((_, n)) = self.nets.iter().find(|n| n.0 == name && !crate::scan::demo::enabled()) {
+                    let ip = n.ip_networks().iter().find(|i| i.addr.is_ipv4()).map_or("—".into(), |i| i.addr.to_string());
+                    v.extend([("Received since start-up", fmt_size(n.total_received())), ("Sent since start-up", fmt_size(n.total_transmitted())), ("IPv4 address", ip), ("Hardware address", n.mac_address().to_string())]);
+                }
+                v
+            }
+            Series::Gpu(i) => {
+                let Some(g) = self.gpus.get(*i) else { return Vec::new() };
+                let mut v = vec![("Utilization", g.utilization.map_or("—".into(), |u| format!("{u:.1}%")))];
+                v.extend(g.mem_used.map(|m| ("Memory in use", fmt_size(m))));
+                v.extend(g.mem_total.map(|m| ("Memory in all", fmt_size(m))));
+                v
+            }
+        }
+    }
+
+    /// The drives the Disks tab lists, added up.
+    fn read_drives(&mut self) {
+        let drives = crate::disks::list();
+        self.disk_total = drives.iter().map(|d| d.total).sum();
+        self.disk_used = drives.iter().map(|d| d.used()).sum();
+        self.drives = drives;
     }
 
     /// `MARKETING_DEMO`: an invented computer, nothing read from this one.
@@ -445,14 +630,20 @@ impl Procs {
             self.net_rx = (2.4 + 1.9 * wave(3.0, s) as f64) * MB as f64;
             self.net_tx = (0.42 + 0.3 * wave(4.0, s) as f64) * MB as f64;
             let gpu = 63.0 + 17.0 * wave(2.0, s);
-            self.gpu = Some(crate::gpu::GpuDevice { name: "Demo Graphics".into(), utilization: Some(gpu), mem_used: Some(6_800 * MB), mem_total: Some(12_000 * MB) });
+            let built_in = 11.0 + 7.0 * wave(7.0, s);
+            self.gpus = [("Demo Graphics", gpu, 6_800, 12_000), ("Demo Integrated Graphics", built_in, 900, 16_000)]
+                .map(|(name, load, used, total)| crate::gpu::GpuDevice { name: name.into(), utilization: Some(load), mem_used: Some(used * MB), mem_total: Some(total * MB) })
+                .into();
             self.mem_total = 32_000 * MB;
             let ago = Duration::from_millis(self.interval_ms * (steps - 1 - k));
             self.record(self.at.checked_sub(ago).unwrap_or(self.at));
         }
         let s = self.demo_step as f32;
         self.cores = (0..8).map(|k| (self.cpu_total + 30.0 * wave(k as f32 + 5.0, s)).clamp(2.0, 100.0)).collect();
-        (self.disk_total, self.disk_used) = (1_000_000 * MB, 612_000 * MB);
+        self.read_drives();
+        let (rx, tx) = (self.net_rx, self.net_tx);
+        self.adapters = vec![("Ethernet".into(), rx * 0.8, tx * 0.8, true), ("Wi-Fi".into(), rx * 0.2, tx * 0.2, true), ("VPN".into(), rx * 0.3, tx * 0.3, false)];
+        self.drive_io = self.drives.iter().enumerate().map(|(i, d)| (d.mount.clone(), (3.0 + 2.5 * wave(i as f32 + 11.0, s) as f64) * MB as f64 / (i + 1) as f64, (1.0 + 0.8 * wave(i as f32 + 14.0, s) as f64) * MB as f64 / (i + 1) as f64)).collect();
         self.rows = APPS
             .iter()
             .enumerate()
@@ -590,7 +781,7 @@ impl Procs {
     /// Is this still the process we listed? The row may be old (paused) and the pid someone else's by now.
     fn same(&mut self, pid: u32, start: u64) -> Option<&sysinfo::Process> {
         let id = sysinfo::Pid::from_u32(pid);
-        self.sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, ProcessRefreshKind::nothing());
+        self.sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, ProcessRefreshKind::nothing().without_tasks());
         self.sys.process(id).filter(|p| p.start_time() == start)
     }
 
@@ -632,7 +823,7 @@ impl Procs {
     /// "2m · 0–100%": what the history graphs cover at the current speed.
     /// ponytail: older samples keep their old spacing right after a speed change
     fn hist_label(&self, scale: &str) -> String {
-        let secs = HIST as u64 * self.interval_ms / 1000;
+        let secs = self.hist.len().min(HIST) as u64 * self.interval_ms / 1000; // the line is stretched to fit these
         let span = if secs % 60 == 0 { format!("{}m", secs / 60) } else { format!("{}m {}s", secs / 60, secs % 60) };
         format!("{span} · {scale}")
     }
@@ -704,13 +895,24 @@ fn search_url(name: &str) -> String {
 fn spark(ui: &Ui, r: Rect, top: f32, data: &[f32], max: f32, color: Color32, label: &str, t: &Theme) {
     let p = ui.painter();
     let chart = Rect::from_min_max(Pos2::new(r.left() + 14.0, top), Pos2::new(r.right() - 14.0, r.bottom() - 30.0));
-    let step = chart.width() / (HIST - 1) as f32;
-    let pt = |i: usize, v: f32| Pos2::new(chart.right() - (data.len() - 1 - i) as f32 * step, chart.bottom() - (v / max).clamp(0.0, 1.0) * chart.height());
+    if data.len() < 5 {
+        ui.painter().text(Pos2::new(r.left() + 14.0, r.bottom() - 14.0), Align2::LEFT_CENTER, "Collecting history…", font(11.0), t.text_faint);
+    } else {
+        p.text(Pos2::new(r.left() + 14.0, r.bottom() - 14.0), Align2::LEFT_CENTER, label, font(11.0), t.text_faint);
+    }
+    area(ui, chart, data, max, color);
+}
+
+/// The filled line itself, from the left edge to the newest reading just short of the right one.
+fn area(ui: &Ui, chart: Rect, data: &[f32], max: f32, color: Color32) {
+    let p = ui.painter();
+    let plot = super::performance::plot(chart);
+    let step = plot.width() / data.len().saturating_sub(1).max(1) as f32;
+    let pt = |i: usize, v: f32| Pos2::new(plot.left() + i as f32 * step, chart.bottom() - (v / max).clamp(0.0, 1.0) * chart.height());
     if data.len() < 5 {
         for (i, v) in data.iter().enumerate() {
             p.circle_filled(pt(i, *v), 1.8, color);
         }
-        p.text(Pos2::new(r.left() + 14.0, r.bottom() - 14.0), Align2::LEFT_CENTER, "Collecting history…", font(11.0), t.text_faint);
         return;
     }
     let pts: Vec<Pos2> = data.iter().enumerate().map(|(i, v)| pt(i, *v)).collect();
@@ -719,7 +921,42 @@ fn spark(ui: &Ui, r: Rect, top: f32, data: &[f32], max: f32, color: Color32, lab
         p.add(Shape::convex_polygon(vec![a, b, Pos2::new(b.x, chart.bottom()), Pos2::new(a.x, chart.bottom())], with_alpha(color, 0.16), Stroke::NONE));
     }
     p.add(Shape::line(pts, Stroke::new(1.6, color)));
-    p.text(Pos2::new(r.left() + 14.0, r.bottom() - 14.0), Align2::LEFT_CENTER, label, font(11.0), t.text_faint);
+}
+
+fn loopback(name: &str) -> bool {
+    name == "lo" || name == "lo0" || name.starts_with("Loopback")
+}
+
+/// What goes over a VPN or a virtual switch also goes over a real adapter, so only those are added up.
+fn total(adapters: &[(String, f64, f64, bool)]) -> (f64, f64) {
+    let real = adapters.iter().any(|a| a.3);
+    adapters.iter().filter(|a| a.3 || !real).fold((0.0, 0.0), |s, a| (s.0 + a.1, s.1 + a.2))
+}
+
+#[cfg(windows)]
+fn physical_adapters<'a>(_: impl Iterator<Item = &'a str>) -> std::collections::HashSet<String> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+    let mut out = std::collections::HashSet::new();
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    // SAFETY: Windows allocates the table, it is read within its count, and freed once.
+    unsafe {
+        if GetIfTable2(&mut table) != 0 {
+            return out;
+        }
+        for row in std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize) {
+            if row.InterfaceAndOperStatusFlags._bitfield & 1 != 0 {
+                let len = row.Alias.iter().position(|c| *c == 0).unwrap_or(row.Alias.len());
+                out.insert(String::from_utf16_lossy(&row.Alias[..len]));
+            }
+        }
+        FreeMibTable(table.cast());
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn physical_adapters<'a>(names: impl Iterator<Item = &'a str>) -> std::collections::HashSet<String> {
+    names.filter(|n| if cfg!(target_os = "macos") { n.starts_with("en") } else { std::path::Path::new("/sys/class/net").join(n).join("device").exists() }).map(str::to_string).collect()
 }
 
 fn rate(bytes: f64) -> String {
@@ -777,7 +1014,7 @@ impl App {
         let t = self.theme.clone();
         let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         // as high as the bar they sit on, so they line up with its icons
-        let h = if matches!(self.screen, Screen::Processes | Screen::Home | Screen::Startup) { HEADER_H } else { self.chrome.0 * 2.0 };
+        let h = if matches!(self.screen, Screen::Processes | Screen::Performance | Screen::Home | Screen::Startup) { HEADER_H } else { self.chrome.0 * 2.0 };
         for i in 0..3 {
             let rect = Rect::from_min_size(Pos2::new(screen.right() - 46.0 * (3 - i) as f32, screen.top()), Vec2::new(46.0, h));
             let resp = ui.interact(rect, Id::new("caption").with(i), Sense::click());
@@ -785,7 +1022,7 @@ impl App {
                 ui.painter().rect_filled(rect, 0.0, if i == 2 { t.danger } else { t.surface_hi });
             }
             let c = rect.center();
-            let ink = if i == 2 && resp.hovered() { Color32::WHITE } else { t.text_dim };
+            let ink = if i == 2 && resp.hovered() { super::theme::ink_on(t.danger) } else { t.text_dim };
             let st = Stroke::new(1.3, ink);
             match i {
                 0 => {
@@ -842,18 +1079,20 @@ impl App {
     }
 
     fn tabs_right(&self, screen: Rect) -> f32 {
-        let n = if cfg!(windows) { 3.0 } else { 2.0 };
-        screen.center().x + (TAB_W * n + 6.0 * (n - 1.0)) / 2.0
+        let n = if cfg!(windows) { 4.0 } else { 3.0 };
+        let w = TAB_W * n + 6.0 * (n - 1.0);
+        // centred, but in a narrow window moved left, clear of the buttons on the right
+        (screen.center().x + w / 2.0).min(screen.right() - CAPTION_W - 130.0)
     }
 
     /// Processes | Startup | Disks switcher, centred at `y`.
     pub fn tabs_ui(&mut self, ui: &mut Ui, screen: Rect, y: f32) {
         let t = self.theme.clone();
-        let tabs = [("Processes", Screen::Processes), ("Startup", Screen::Startup), ("Disks", Screen::Home)];
+        let tabs = [("Processes", Screen::Processes), ("Performance", Screen::Performance), ("Startup", Screen::Startup), ("Disks", Screen::Home)];
         // only Windows keeps a list of startup apps we can change
         let tabs: Vec<_> = tabs.into_iter().filter(|t| cfg!(windows) || t.1 != Screen::Startup).collect();
         let (w, h, gap) = (TAB_W, 28.0, 6.0);
-        let x0 = 2.0 * screen.center().x - self.tabs_right(screen);
+        let x0 = self.tabs_right(screen) - (w + gap) * tabs.len() as f32 + gap;
         for (i, (label, target)) in tabs.iter().enumerate() {
             let rect = Rect::from_min_size(Pos2::new(x0 + i as f32 * (w + gap), y), Vec2::new(w, h));
             let active = self.screen == *target;
@@ -931,7 +1170,7 @@ impl App {
             if hot || resp.hovered() {
                 ui.painter().rect_filled(r, cr(6.0), if hot { t.danger } else { t.surface_hi });
             }
-            let ink = if hot { Color32::WHITE } else if *danger { t.danger } else { t.text };
+            let ink = if hot { super::theme::ink_on(t.danger) } else if *danger { t.danger } else { t.text };
             if let Some(icon) = icon {
                 super::lucide::draw(ui.painter(), *icon, Rect::from_center_size(Pos2::new(r.left() + 18.0, r.center().y), Vec2::splat(15.0)), if *danger { ink } else { t.text_dim });
             }
@@ -990,7 +1229,6 @@ impl App {
 
     pub fn procs_ui(&mut self, ui: &mut Ui, screen: Rect) {
         self.procs.grouped = self.settings.group_apps;
-        self.procs.tick();
         let t = self.theme.clone();
 
         // ---- header bar (shared with the Disks tab)
@@ -1168,7 +1406,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let mut budget = 4u32;
         // an open menu or dialog keeps the table still
-        let blocked = self.procs.menu != 0 || self.procs.details.is_some() || self.procs.graph.is_some();
+        let blocked = self.procs.menu != 0 || self.procs.details.is_some();
         self.procs.confirm = self.procs.confirm.take().filter(|c| c.1.elapsed() < Duration::from_secs(4));
         let note = match (&self.procs.error, &self.procs.confirm) {
             (Some(e), _) => Some(e.clone()),
@@ -1187,8 +1425,19 @@ impl App {
         let scroll = if blocked { scroll.scroll_source(egui::containers::scroll_area::ScrollSource::NONE) } else { scroll };
         scroll.show(&mut table, |ui| {
         let (area, _) = ui.allocate_exact_size(Vec2::new(list.width(), page_rows.len() as f32 * ROW_H), Sense::hover());
+        // rows that change place glide there; drawn frames are only asked for while one is moving
+        let dt = std::mem::replace(&mut self.procs.slid_at, Instant::now()).elapsed().as_secs_f32().min(1.0 / 30.0);
+        let before = std::mem::take(&mut self.procs.slide);
         for (n, Line { row: Row { pid, start, name, status, cpu, ram, virt, disk, run, exe, .. }, kind }) in page_rows.iter().enumerate() {
-            let y = area.top() + n as f32 * ROW_H;
+            let key = (*pid, matches!(kind, Kind::Head(..)));
+            let to = n as f32 * ROW_H;
+            let at = before.get(&key).map_or(to, |from| glide(*from, to, dt));
+            self.procs.slide.insert(key, at);
+            if at != to {
+                // 30 frames a second is smooth enough, at half the work of 60
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            }
+            let y = area.top() + at;
             if y > list.bottom() || y + ROW_H < list.top() {
                 continue;
             }
@@ -1205,6 +1454,10 @@ impl App {
             }
             if is_app && clicks.clicked() {
                 toggle_app = Some(page_rows[n].row.app());
+            }
+            // on the move it passes over others: cover them
+            if at != to {
+                ui.painter().rect_filled(row, 0.0, t.bg_top);
             }
             let hover = !blocked && ui.rect_contains_pointer(row);
             if hover {
@@ -1256,27 +1509,27 @@ impl App {
             ui.painter().text(Pos2::new(col_x[7] + 6.0, cy), Align2::LEFT_CENTER, if *start == 0 { "—".into() } else { fmt_run(*run) }, mono, t.text_dim);
 
             // actions: pin, info, kill (28px bordered buttons, lucide icons)
-            let btn = |ui: &mut Ui, i: usize, id: &str, icon: Lu, fill: Option<Color32>, ink: Color32, edge: Color32| -> bool {
+            let btn = |ui: &mut Ui, i: usize, id: &str, icon: Lu, fill: Option<Color32>, ink: Color32, edge: Color32, tip: &str| -> bool {
                 let r = Rect::from_center_size(Pos2::new(col_x[8] + 18.0 + i as f32 * 36.0, cy), Vec2::splat(28.0));
                 let resp = ui.interact(r, Id::new(id).with((*pid, is_app)), Sense::click());
                 let bg = fill.unwrap_or(if resp.hovered() { t.surface_hi } else { t.surface });
                 ui.painter().rect_filled(r, cr(7.0), bg);
                 ui.painter().rect_stroke(r, cr(7.0), Stroke::new(1.0, edge), StrokeKind::Inside);
                 super::lucide::draw(ui.painter(), icon, r.shrink(7.0), ink);
-                resp.clicked()
+                resp.on_hover_text(tip).clicked()
             };
-            if btn(ui, 0, "pin", Lu::Pin, pinned.then(|| with_alpha(t.accent, 0.25)), if pinned { t.accent } else { t.text_dim }, if pinned { t.accent } else { t.stroke }) {
+            if btn(ui, 0, "pin", Lu::Pin, pinned.then(|| with_alpha(t.accent, 0.25)), if pinned { t.accent } else { t.text_dim }, if pinned { t.accent } else { t.stroke }, if pinned { "Unpin" } else { "Pin to the top" }) {
                 toggle_pin = Some((members, pinned));
             }
-            if btn(ui, 1, "info", Lu::Info, None, t.text_dim, t.stroke) {
+            if btn(ui, 1, "info", Lu::Info, None, t.text_dim, t.stroke, "Details") {
                 self.procs.details = Some(*pid);
             }
             let armed = self.procs.confirm.as_ref().is_some_and(|c| c.0 == end);
             // Windows itself can't be ended as a whole
             let allowed = !(is_app && page_rows[n].row.core());
             if !allowed {
-                btn(ui, 2, "kill", Lu::X, None, t.text_faint, t.stroke);
-            } else if btn(ui, 2, "kill", Lu::X, armed.then_some(t.danger), if armed { Color32::WHITE } else { t.danger }, with_alpha(t.danger, 0.7)) {
+                btn(ui, 2, "kill", Lu::X, None, t.text_faint, t.stroke, "Windows' own processes can't all be ended at once");
+            } else if btn(ui, 2, "kill", Lu::X, armed.then_some(t.danger), if armed { super::theme::ink_on(t.danger) } else { t.danger }, with_alpha(t.danger, 0.7), match (armed, is_app) { (true, _) => "Click again to force stop", (_, true) => "Force stop the app and all its processes", _ => "Force stop" }) {
                 if armed {
                     do_kill = Some(end);
                 } else {
@@ -1308,11 +1561,14 @@ impl App {
         let gap = 12.0;
         let cw = (screen.width() - PAD * 2.0 - gap * 5.0) / 6.0;
         let cr_of = |i: usize| Rect::from_min_size(Pos2::new(screen.left() + PAD + i as f32 * (cw + gap), cards_top), Vec2::new(cw, CARDS_H));
-        // a click opens the card's graph
-        for (i, k) in [(0, 0), (1, 1), (2, 2), (5, 3)] {
+        // a click opens the card's device on the Performance tab
+        let drive = self.procs.drives.first().map(|d| Series::Disk(d.mount.clone()));
+        let adapter = self.procs.adapters.first().map_or_else(String::new, |a| a.0.clone());
+        for (i, series) in [(0, Some(Series::Cpu)), (1, Some(Series::Mem)), (2, (!self.procs.gpus.is_empty()).then_some(Series::Gpu(0))), (3, drive), (5, Some(Series::Net(adapter)))] {
             let resp = ui.interact(cr_of(i), Id::new("card").with(i), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            if resp.clicked() && (k != 2 || self.procs.gpu.is_some()) {
-                self.procs.graph = Some(k);
+            if let (true, Some(series)) = (resp.clicked(), series) {
+                self.procs.perf = series;
+                self.screen = Screen::Performance;
             }
         }
         let pr = &self.procs;
@@ -1333,7 +1589,7 @@ impl App {
             ui.painter().rect_filled(Rect::from_min_size(b.min, Vec2::new(b.width() * (c / 100.0).clamp(0.0, 1.0), 4.0)), cr(2.0), load_color(*c, &t));
             ui.painter().text(Pos2::new(b.center().x, r.top() + 135.0), Align2::CENTER_CENTER, i.to_string(), font(10.0), t.text_faint);
         }
-        spark(ui, r, r.top() + 152.0, &pr.recent(0), 100.0, t.accent, hist_label, &t);
+        spark(ui, r, r.top() + 152.0, &pr.recent(&Series::Cpu), 100.0, t.accent, hist_label, &t);
 
         // Memory
         let r = cr_of(1);
@@ -1344,12 +1600,13 @@ impl App {
         let mem_pct = if pr.mem_total > 0 { pr.mem_used as f32 / pr.mem_total as f32 * 100.0 } else { 0.0 };
         row(ui, r, r.top() + 126.0, "Not in use", &fmt_size(pr.mem_total.saturating_sub(pr.mem_used)), t.text, &t);
         row(ui, r, r.top() + 148.0, "Utilization", &format!("{mem_pct:.1}%"), t.text, &t);
-        spark(ui, r, r.top() + 164.0, &pr.recent(1), 100.0, t.danger, hist_label, &t);
+        spark(ui, r, r.top() + 164.0, &pr.recent(&Series::Mem), 100.0, t.danger, hist_label, &t);
 
         // GPU
         let r = cr_of(2);
-        card_head(ui, r, "GPU", Lu::Gpu, t.ok, None, &t);
-        match &pr.gpu {
+        let more = (pr.gpus.len() > 1).then(|| format!("+{} more", pr.gpus.len() - 1));
+        card_head(ui, r, "GPU", Lu::Gpu, t.ok, more.as_deref(), &t);
+        match pr.gpus.first() {
             Some(g) => {
                 let (val, unit) = g.utilization.map(|u| (format!("{u:.1}"), "%")).unwrap_or(("—".into(), ""));
                 big(ui, Pos2::new(r.left() + 14.0, r.top() + 56.0), &val, unit, 30.0, &t);
@@ -1358,7 +1615,9 @@ impl App {
                 if let Some(m) = g.mem_used {
                     ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 124.0), Align2::LEFT_CENTER, match g.mem_total { Some(tot) => format!("{} of {}", fmt_size(m), fmt_size(tot)), None => format!("Memory · {}", fmt_size(m)) }, font(12.5), t.text_dim);
                 }
-                spark(ui, r, r.top() + 164.0, &pr.recent(2), 100.0, t.ok, hist_label, &t);
+                if g.utilization.is_some() {
+                    spark(ui, r, r.top() + 164.0, &pr.recent(&Series::Gpu(0)), 100.0, t.ok, hist_label, &t);
+                }
             }
             None => {
                 big(ui, Pos2::new(r.left() + 14.0, r.top() + 56.0), "—", "", 30.0, &t);
@@ -1374,7 +1633,12 @@ impl App {
         big(ui, Pos2::new(r.left() + 14.0, r.top() + 56.0), &v, &u, 30.0, &t);
         ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, format!("free of {}", fmt_size(pr.disk_total)), font(12.5), t.text_dim);
         let d_pct = if pr.disk_total > 0 { pr.disk_used as f32 / pr.disk_total as f32 * 100.0 } else { 0.0 };
-        row(ui, r, r.top() + 126.0, "Used", &fmt_size(pr.disk_used), t.warn, &t);
+        let mut used_y = 126.0;
+        if pr.drives.len() > 1 {
+            ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 118.0), Align2::LEFT_CENTER, format!("across {} drives", pr.drives.len()), font(12.5), t.text_dim);
+            used_y = 142.0;
+        }
+        row(ui, r, r.top() + used_y, "Used", &fmt_size(pr.disk_used), t.warn, &t);
         bar(ui, Rect::from_min_size(Pos2::new(r.left() + 14.0, r.bottom() - 46.0), Vec2::new(r.width() - 28.0, 8.0)), d_pct / 100.0, t.accent2, &t);
         ui.painter().circle_filled(Pos2::new(r.left() + 18.0, r.bottom() - 22.0), 3.0, t.accent2);
         ui.painter().text(Pos2::new(r.left() + 28.0, r.bottom() - 22.0), Align2::LEFT_CENTER, format!("{d_pct:.1}% used"), font(11.0), t.text_dim);
@@ -1385,7 +1649,10 @@ impl App {
         // System
         let r = cr_of(4);
         card_head(ui, r, "System", Lu::Server, t.text_dim, None, &t);
-        big(ui, Pos2::new(r.left() + 14.0, r.top() + 60.0), &fmt_uptime(if crate::scan::demo::enabled() { 5 * 3600 + 12 * 60 } else { System::uptime() }), "", 22.0, &t);
+        let up = fmt_uptime(if crate::scan::demo::enabled() { 5 * 3600 + 12 * 60 } else { System::uptime() });
+        // smaller in a narrow window, so weeks of uptime stay inside the card
+        let wide = ui.painter().layout_no_wrap(up.clone(), bold(22.0), t.text).size().x;
+        big(ui, Pos2::new(r.left() + 14.0, r.top() + 60.0), &up, "", 22.0 * ((r.width() - 24.0) / wide).min(1.0), &t);
         ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, "Uptime", font(12.5), t.text_dim);
         ui.painter().line_segment([Pos2::new(r.left() + 14.0, r.top() + 150.0), Pos2::new(r.right() - 14.0, r.top() + 150.0)], Stroke::new(1.0, t.stroke));
         ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 172.0), Align2::LEFT_CENTER, "Load average", font(12.5), t.text_dim);
@@ -1400,7 +1667,7 @@ impl App {
         big(ui, Pos2::new(r.left() + 14.0, r.top() + 56.0), &v, &format!("{u}/s"), 30.0, &t);
         ui.painter().text(Pos2::new(r.left() + 14.0, r.top() + 100.0), Align2::LEFT_CENTER, "↓ Received", font(12.5), t.text_dim);
         row(ui, r, r.top() + 126.0, "↑ Sent", &rate(pr.net_tx), t.text, &t);
-        let net = pr.recent(3);
+        let net = pr.recent(&Series::Net(String::new()));
         let nmax = (net.iter().cloned().fold(0.0_f32, f32::max) * 1.2).max(1024.0);
         spark(ui, r, r.top() + 150.0, &net, nmax, t.accent, &pr.hist_label("auto"), &t);
 
@@ -1556,8 +1823,6 @@ impl App {
             }
         }
 
-        self.graph_ui(ui, screen);
-
         // ---- process details dialog (the info button)
         if let Some(pid) = self.procs.details {
             let row = self.procs.rows.iter().find(|r| r.pid == pid);
@@ -1708,6 +1973,54 @@ mod tests {
         for (pid, start) in found {
             assert!(p.same(pid, start).is_none_or(|x| x.status() == sysinfo::ProcessStatus::Zombie), "{pid} still runs");
         }
+    }
+
+    #[test]
+    fn readings_that_are_missing_are_left_out() {
+        let mut p = Procs::default();
+        let gpu = |load| crate::gpu::GpuDevice { name: String::new(), utilization: load, mem_used: None, mem_total: None };
+        p.gpus = vec![gpu(None), gpu(Some(7.0))];
+        p.drive_io = vec![("C:".into(), 3.0, 4.0)];
+        p.record(Instant::now());
+        assert!(p.recent(&Series::Gpu(0)).is_empty());
+        assert_eq!(p.recent(&Series::Gpu(1)), [7.0]);
+        let h = p.history(&Series::Disk("C:".into()), 60.0, Instant::now());
+        assert_eq!((round_up(1024.0), round_up(3000.0 * 1024.0)), (1024.0, 5.0 * 1024.0 * 1024.0));
+        assert_eq!((h.len(), h[0].1), (1, [3.0, 4.0]));
+        assert_eq!(p.scale(&Series::Disk("C:".into()), &h), 1024.0);
+        assert!(p.devices().iter().any(|d| d.series == Series::Gpu(1) && d.title == "GPU 2"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn threads_are_not_listed_as_processes() {
+        let (stop, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || wait.recv());
+        let mut p = Procs::default();
+        p.tick();
+        let me = std::process::id();
+        let exe = p.rows.iter().find(|r| r.pid == me).unwrap().app();
+        assert_eq!(p.rows.iter().filter(|r| r.app() == exe).count(), 1);
+        drop(stop);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn rows_glide_and_settle() {
+        let (mut y, mut frames) = (0.0, 0);
+        while y != 360.0 {
+            let next = glide(y, 360.0, 1.0 / 30.0);
+            assert!(next > y && next <= 360.0);
+            (y, frames) = (next, frames + 1);
+        }
+        assert!((4..10).contains(&frames), "{frames}");
+    }
+
+    #[test]
+    fn virtual_adapters_are_not_counted_twice() {
+        let a = |rx, real| (String::new(), rx, 1.0, real);
+        assert_eq!(total(&[a(10.0, true), a(9.0, false), a(2.0, true)]), (12.0, 2.0));
+        assert_eq!(total(&[a(9.0, false)]), (9.0, 1.0), "nothing known to be physical");
     }
 
     #[test]

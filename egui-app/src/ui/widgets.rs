@@ -2,7 +2,7 @@
 //! control is painted with the painter and animated with egui's animation
 //! helpers.
 
-use super::theme::{lerp_color, lighten, with_alpha, Theme};
+use super::theme::{ink_on, lerp_color, lighten, with_alpha, Theme};
 use eframe::egui::{
     self, epaint::Shadow, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Mesh, Painter, Pos2, Rect,
     Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
@@ -120,8 +120,8 @@ pub fn button_shaped(ui: &mut Ui, rect: Rect, id: Id, label: &str, icon: Option<
     let painter = ui.painter();
     let r = rect.shrink(p * 0.6);
     let (fill, text) = match style {
-        BtnStyle::Primary => (lerp_color(theme.accent, lighten(theme.accent, 0.08), h), Color32::WHITE),
-        BtnStyle::Danger => (lerp_color(theme.danger, lighten(theme.danger, 0.08), h), Color32::WHITE),
+        BtnStyle::Primary => (lerp_color(theme.accent, lighten(theme.accent, 0.08), h), ink_on(theme.accent)),
+        BtnStyle::Danger => (lerp_color(theme.danger, lighten(theme.danger, 0.08), h), ink_on(theme.danger)),
         BtnStyle::Ghost => (lerp_color(with_alpha(theme.surface, 0.0), theme.surface_hi, h), theme.text),
         BtnStyle::Subtle => (lerp_color(theme.surface, theme.surface_hi, h), theme.text),
     };

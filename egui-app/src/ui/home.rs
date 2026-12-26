@@ -69,13 +69,29 @@ impl App {
             self.volume_card(ui, rect, i, v);
             y += 86.0;
         }
+        if volumes.len() > 1 {
+            let rect = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(w, 64.0));
+            let open = self.sessions.iter().position(|s| matches!(s.target, Target::AllDrives(_)));
+            let sub = match open.map(|i| &self.sessions[i]) {
+                Some(s) if s.is_scanning() => format!("scanning · {} files{}", crate::tree::fmt_count_compact(s.progress.files.load(Ordering::Relaxed)), s.progress.time_left().map_or_else(String::new, |l| format!(" · {l}"))),
+                _ => format!("One view of all {} drives, {} in use", volumes.len(), fmt_size(volumes.iter().map(|v| v.used()).sum())),
+            };
+            let button = if open.is_some() { (tr("View"), Icon::Eye) } else { (tr("Scan"), Icon::Bolt) };
+            if tool_card(ui, rect, Id::new("all-drives"), Icon::Disk, "Scan all drives", &sub, button, &theme) {
+                match open {
+                    Some(i) => self.screen = Screen::Session(i),
+                    None => self.start_session(Target::AllDrives(volumes.clone())),
+                }
+            }
+            y += 74.0;
+        }
         if volumes.is_empty() {
             ui.painter().text(Pos2::new(x0, y + 10.0), Align2::LEFT_TOP, tr("No disks found"), font(13.0), theme.text_faint);
             y += 40.0;
         }
 
         // --- other sessions (folders, servers, cloud)
-        let others: Vec<usize> = (0..self.sessions.len()).filter(|i| !matches!(self.sessions[*i].target, Target::Volume(_))).collect();
+        let others: Vec<usize> = (0..self.sessions.len()).filter(|i| !matches!(self.sessions[*i].target, Target::Volume(_) | Target::AllDrives(_))).collect();
         if !others.is_empty() {
             y += 8.0;
             section_label(ui, Pos2::new(x0, y), tr("RECENT SCANS"), &theme);
@@ -128,7 +144,12 @@ impl App {
         section_label(ui, Pos2::new(x0, y), tr("TOOLS"), &theme);
         y += 22.0;
         let rect = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(w, 64.0));
-        if tool_card(ui, rect, Id::new("tool-dupes"), Icon::Copies, tr("Find duplicates"), tr("Photos, videos and projects copied in more than one place"), self.dupes.as_ref().map(|d| d.is_scanning()), &theme) {
+        let (sub, label) = match self.dupes.as_ref().map(|d| d.is_scanning()) {
+            Some(true) => (tr("Comparing…"), tr("View")),
+            Some(false) => (tr("Photos, videos and projects copied in more than one place"), tr("View")),
+            None => (tr("Photos, videos and projects copied in more than one place"), tr("Open")),
+        };
+        if tool_card(ui, rect, Id::new("tool-dupes"), Icon::Copies, tr("Find duplicates"), sub, (label, Icon::Copies), &theme) {
             self.open_dupes();
         }
         y += 76.0;
@@ -171,7 +192,7 @@ impl App {
             let tile = Rect::from_min_size(r.min + Vec2::new(14.0, 16.0), Vec2::splat(44.0));
             let tc = if v.is_boot { theme.accent } else if v.removable { theme.warn } else { theme.accent2 };
             p.rect_filled(tile, cr(8.0), tc);
-            widgets::draw_icon(p, if v.removable { Icon::External } else { Icon::Disk }, tile.shrink(10.0), Color32::WHITE);
+            widgets::draw_icon(p, if v.removable { Icon::External } else { Icon::Disk }, tile.shrink(10.0), super::theme::ink_on(tc));
             // texts
             p.text(Pos2::new(tile.right() + 14.0, r.top() + 26.0), Align2::LEFT_CENTER, &v.name, bold(15.0), theme.text);
             let kind = if v.is_boot { tr("startup disk") } else if v.removable { tr("removable") } else { tr("volume") };
@@ -182,18 +203,27 @@ impl App {
 
         // right side: bar + button(s)
         let btn = Rect::from_min_size(Pos2::new(r.right() - 118.0, r.center().y - 16.0), Vec2::new(104.0, 32.0));
-        // leave room for the small refresh / cancel button that sits left of `btn`
-        let bar = Rect::from_min_size(Pos2::new(btn.left() - 48.0 - 190.0, r.center().y - 10.0), Vec2::new(190.0, 8.0));
+        // a second way in for a drive whose file index can be read
+        let fast = cfg!(windows) && v.fs.eq_ignore_ascii_case("ntfs") && !crate::scan::demo::enabled();
+        // leave room for the small refresh / cancel button (or the fast scan) left of `btn`
+        let beside = if fast && session.is_none() { 118.0 } else { 48.0 };
+        let bar = Rect::from_min_size(Pos2::new(btn.left() - beside - 190.0, r.center().y - 10.0), Vec2::new(190.0, 8.0));
         let p = ui.painter().clone();
         match session.map(|s| &self.sessions[s]) {
             Some(s) if s.is_scanning() => {
                 let frac = s.progress.fraction();
                 widgets::progress_bar(&p, bar, frac, &theme, self.time, None);
                 let files = s.progress.files.load(Ordering::Relaxed);
+                let waiting = *s.progress.status.lock().unwrap() == "Fast scan" && frac.is_none();
                 let txt = match frac {
                     Some(f) => trf("scanning · {percent}% · {files} files", &[("percent", &format!("{:.0}", f * 100.0)), ("files", &crate::tree::fmt_count_compact(files))]),
                     None => trf("scanning · {files} files", &[("files", &crate::tree::fmt_count_compact(files))]),
                 };
+                let txt = match s.progress.time_left() {
+                    Some(l) => format!("{txt} · {l}"),
+                    None => txt,
+                };
+                let txt = if waiting { "Waiting for Windows permission…".to_string() } else { txt };
                 p.text(Pos2::new(bar.left(), bar.bottom() + 12.0), Align2::LEFT_CENTER, txt, font(11.5), theme.text_dim);
                 if widgets::button(ui, btn, id.with("view"), tr("Watch"), Some(Icon::Eye), BtnStyle::Subtle, &theme).clicked() {
                     self.screen = Screen::Session(session.unwrap());
@@ -219,6 +249,15 @@ impl App {
                         self.start_session(Target::Volume(v.clone()));
                     }
                 } else if {
+                    #[cfg(windows)]
+                    if fast {
+                        let r = btn.translate(Vec2::new(-btn.width() - 10.0, 0.0));
+                        let resp = widgets::button(ui, r, id.with("fast"), "Fast scan", None, BtnStyle::Subtle, &theme);
+                        if resp.on_hover_text("Reads the drive's file index, much faster. Windows asks for administrator permission.").clicked() {
+                            self.start_fast(v.clone());
+                            return;
+                        }
+                    }
                     self.mark(format!("scan:{}", v.mount), btn);
                     widgets::button(ui, btn, id.with("scan"), tr("Scan"), Some(Icon::Bolt), BtnStyle::Primary, &theme).clicked() || resp.clicked()
                 } {
@@ -239,7 +278,7 @@ impl App {
             Target::Folder(_) => (Icon::Folder, tr("folder")),
             Target::Ssh { .. } => (Icon::Server, tr("server")),
             Target::Rclone(_) => (Icon::Cloud, tr("cloud")),
-            Target::Volume(_) => (Icon::Disk, tr("disk")),
+            Target::Volume(_) | Target::AllDrives(_) => (Icon::Disk, tr("disk")),
         };
         let size = {
             let t = s.tree.read().unwrap();
@@ -282,9 +321,9 @@ pub fn section_label(ui: &Ui, pos: Pos2, text: &str, theme: &super::theme::Theme
     ui.painter().text(pos, Align2::LEFT_TOP, text, bold(11.0), theme.text_faint);
 }
 
-/// A wide card that opens a tool; `running` is Some once the tool was opened.
+/// A wide card with one button, such as a tool to open.
 #[allow(clippy::too_many_arguments)]
-fn tool_card(ui: &mut Ui, rect: Rect, id: Id, icon: Icon, title: &str, sub: &str, running: Option<bool>, theme: &super::theme::Theme) -> bool {
+fn tool_card(ui: &mut Ui, rect: Rect, id: Id, icon: Icon, title: &str, sub: &str, button: (&str, Icon), theme: &super::theme::Theme) -> bool {
     let resp = ui.interact(rect, id, Sense::click());
     let h = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.15);
     {
@@ -294,18 +333,13 @@ fn tool_card(ui: &mut Ui, rect: Rect, id: Id, icon: Icon, title: &str, sub: &str
         p.rect_stroke(r, cr(10.0), Stroke::new(1.0, lerp_color(with_alpha(theme.stroke, 0.6), theme.accent, h * 0.5)), egui::StrokeKind::Inside);
         let tile = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::splat(40.0));
         widgets::rounded_hgradient(p, tile, 8.0, theme.accent, theme.accent2);
-        widgets::draw_icon(p, icon, tile.shrink(10.0), Color32::WHITE);
+        widgets::draw_icon(p, icon, tile.shrink(10.0), super::theme::ink_on(theme.accent));
         p.text(Pos2::new(tile.right() + 12.0, r.top() + 22.0), Align2::LEFT_CENTER, title, bold(14.0), theme.text);
-        let status = match running {
-            Some(true) => tr("Comparing…").to_string(),
-            _ => sub.to_string(),
-        };
-        let st = widgets::truncate(p, &status, &font(12.0), r.width() - 200.0);
+        let st = widgets::truncate(p, sub, &font(12.0), r.width() - 200.0);
         p.text(Pos2::new(tile.right() + 12.0, r.top() + 42.0), Align2::LEFT_CENTER, st, font(12.0), theme.text_dim);
     }
     let btn = Rect::from_min_size(Pos2::new(rect.right() - 118.0, rect.center().y - 16.0), Vec2::new(104.0, 32.0));
-    let label = if running.is_some() { tr("View") } else { tr("Open") };
-    widgets::button(ui, btn, id.with("b"), label, Some(Icon::Copies), BtnStyle::Primary, theme).clicked() || resp.clicked()
+    widgets::button(ui, btn, id.with("b"), button.0, Some(button.1), BtnStyle::Primary, theme).clicked() || resp.clicked()
 }
 
 fn source_card(ui: &mut Ui, rect: Rect, id: Id, icon: Icon, title: &str, sub: &str, theme: &super::theme::Theme) -> egui::Response {

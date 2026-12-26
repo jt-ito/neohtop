@@ -27,13 +27,13 @@ struct Ctx {
 }
 
 #[derive(Default)]
-struct Listing {
-    dirs: Vec<(String, u64)>,
-    mounts: Vec<String>,
-    files: Vec<(String, u64)>,
-    small_size: u64,
-    small_count: u32,
-    denied: bool,
+pub(super) struct Listing {
+    pub dirs: Vec<(String, u64)>,
+    pub mounts: Vec<String>,
+    pub files: Vec<(String, u64)>,
+    pub small_size: u64,
+    pub small_count: u32,
+    pub denied: bool,
 }
 
 impl Listing {
@@ -59,6 +59,13 @@ fn list_dir(path: &Path, ctx: &Ctx, all_files: bool) -> Listing {
     }
     ctx.progress.files.fetch_add(nfiles, Ordering::Relaxed);
     ctx.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
+
+    if let Some(index) = &ctx.progress.types {
+        let mut index = index.lock().unwrap();
+        for (name, size) in &files {
+            index.add(&name.to_string_lossy(), *size, || path.join(name).to_string_lossy().into_owned());
+        }
+    }
 
     // Keep only the biggest files as individual nodes.
     let max = if all_files { 5000 } else { ctx.limits.max_files_per_dir };
@@ -184,7 +191,7 @@ fn gather_std(path: &Path, ctx: &Ctx, out: &mut Listing, files: &mut Vec<(OsStri
     true
 }
 
-fn insert_listing(tree: &mut Tree, node: u32, l: &Listing) -> Vec<(u32, String)> {
+pub(super) fn insert_listing(tree: &mut Tree, node: u32, l: &Listing) -> Vec<(u32, String)> {
     let mut new_dirs = Vec::with_capacity(l.dirs.len());
     let mut total = 0u64;
     for (name, own) in &l.dirs {
@@ -278,32 +285,66 @@ pub fn thread_count() -> usize {
     if let Some(n) = std::env::var("SQD_THREADS").ok().and_then(|s| s.parse().ok()) {
         return n;
     }
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 8)
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // on Windows the threads mostly wait for the disk (and the virus scanner):
+    // more of them than cores is faster (C:\Windows: 6 → 18 s, 16 → 12 s)
+    if cfg!(windows) { (n * 3).clamp(8, 16) } else { n.clamp(4, 8) }
 }
 
-/// Scans `root` into `tree` (whose root node must represent `root`). Blocks.
-pub fn run(tree: SharedTree, root: &Path, progress: Arc<Progress>, limits: ScanLimits, threads: usize) {
-    let ctx = Ctx {
+fn scan_ctx(root: &Path, progress: Arc<Progress>, limits: ScanLimits) -> Ctx {
+    Ctx {
         allowed_devs: platform::allowed_devices(root),
         skip: platform::skip_paths(root),
         hardlinks: Mutex::new(HashSet::new()),
         clones: Mutex::new(HashSet::new()),
         limits,
-        progress: progress.clone(),
-    };
+        progress,
+    }
+}
+
+/// Scans `root` into `tree` (whose root node must represent `root`). Blocks.
+pub fn run(tree: SharedTree, root: &Path, progress: Arc<Progress>, limits: ScanLimits, threads: usize) {
     // The root directory itself.
     let root_id = tree.read().unwrap().root;
-    let q = Queue { state: Mutex::new((VecDeque::from([(root_id, root.to_path_buf())]), 0)), cv: Condvar::new() };
+    run_at(&tree, root_id, root, &scan_ctx(root, progress, limits), threads);
+}
+
+fn run_at(tree: &SharedTree, node: u32, root: &Path, ctx: &Ctx, threads: usize) {
+    let q = Queue { state: Mutex::new((VecDeque::from([(node, root.to_path_buf())]), 0)), cv: Condvar::new() };
     std::thread::scope(|s| {
         for _ in 0..threads.max(1) {
-            s.spawn(|| worker(&tree, &q, &ctx));
+            s.spawn(|| worker(tree, &q, ctx));
         }
     });
 }
 
+fn timed_progress() -> Arc<Progress> {
+    Arc::new(Progress { started: Mutex::new(Some(std::time::Instant::now())), types: Some(Default::default()), ..Default::default() })
+}
+
+/// Whatever the volume reports as used but the scan under `node` could not see.
+fn add_hidden_space(tree: &SharedTree, node: u32, root: &Path, space: Option<(u64, u64)>) {
+    if let Some((total, avail)) = space {
+        let used = total.saturating_sub(avail);
+        let mut tr = tree.write().unwrap();
+        let seen = tr.get(node).size;
+        if used > seen {
+            tr.add_hidden(node, used - seen, platform::hidden_parts(root));
+        }
+    }
+}
+
+fn finish(progress: &Progress, started: std::time::Instant) {
+    progress.set_status(format!("Scanned in {:.1}s", started.elapsed().as_secs_f32()));
+    if let Some(index) = &progress.types {
+        index.lock().unwrap().done = true;
+    }
+    progress.done.store(true, Ordering::Relaxed);
+}
+
 /// Starts an asynchronous scan of a local path.
 pub fn start(root: PathBuf, display_name: String) -> ScanHandle {
-    let progress = Arc::new(Progress::default());
+    let progress = timed_progress();
     let root_str = root.to_string_lossy().into_owned();
     let tree = Arc::new(RwLock::new(Tree::new(&root_str, &display_name, Source::Local)));
     let (t, p) = (tree.clone(), progress.clone());
@@ -322,18 +363,44 @@ pub fn start(root: PathBuf, display_name: String) -> ScanHandle {
             let started = std::time::Instant::now();
             run(t.clone(), &root, p.clone(), limits, thread_count());
             if !p.cancelled() && volume_root {
-                if let Some((total, avail)) = space {
-                    // Whatever the volume reports as used but we could not see.
-                    let used = total.saturating_sub(avail);
-                    let mut tr = t.write().unwrap();
-                    let seen = tr.get(tr.root).size;
-                    if used > seen {
-                        tr.add_hidden(used - seen, platform::hidden_parts(&root));
-                    }
+                add_hidden_space(&t, 0, &root, space);
+            }
+            finish(&p, started);
+        })
+        .expect("spawn scan thread");
+    ScanHandle { tree, progress }
+}
+
+/// Scans several drives at once into one tree: a folder for each under a root
+/// that is not a place on disk (its path is empty).
+pub fn start_all(mounts: Vec<String>, display_name: String) -> ScanHandle {
+    let progress = timed_progress();
+    let mut tree = Tree::new("", &display_name, Source::Local);
+    let drives: Vec<(u32, PathBuf)> = mounts.iter().map(|m| (tree.add_child(tree.root, m, Kind::Dir, 0, 0), PathBuf::from(m))).collect();
+    let tree = Arc::new(RwLock::new(tree));
+    let (t, p) = (tree.clone(), progress.clone());
+    std::thread::Builder::new()
+        .name("scan".into())
+        .spawn(move || {
+            let space: Vec<_> = drives.iter().map(|d| platform::volume_space(&d.1)).collect();
+            let used: u64 = space.iter().flatten().map(|(total, avail)| total.saturating_sub(*avail)).sum();
+            p.expected.store(used, Ordering::Relaxed);
+            let limits = ScanLimits::for_expected(used);
+            p.set_status("Scanning");
+            let started = std::time::Instant::now();
+            std::thread::scope(|s| {
+                for (node, root) in &drives {
+                    let (t, p) = (&t, p.clone());
+                    s.spawn(move || run_at(t, *node, root, &scan_ctx(root, p, limits), thread_count()));
+                }
+            });
+            if !p.cancelled() {
+                for ((node, root), space) in drives.iter().zip(space) {
+                    add_hidden_space(&t, *node, root, space);
                 }
             }
-            p.set_status(format!("Scanned in {:.1}s", started.elapsed().as_secs_f32()));
-            p.done.store(true, Ordering::Relaxed);
+            t.write().unwrap().get_mut(0).flags |= F_DONE;
+            finish(&p, started);
         })
         .expect("spawn scan thread");
     ScanHandle { tree, progress }
@@ -355,6 +422,22 @@ fn quiet_ctx(root: &Path) -> Ctx {
         clones: Mutex::new(HashSet::new()),
         limits: ScanLimits::default(),
         progress: Arc::new(Progress::default()),
+    }
+}
+
+/// Every file below `root`, one folder at a time, by the same rules as a scan.
+pub fn walk_files(root: &Path, cancel: &std::sync::atomic::AtomicBool, mut folder: impl FnMut(&Path, Vec<(String, u64)>)) {
+    let mut ctx = quiet_ctx(root);
+    ctx.skip = platform::skip_paths(root);
+    ctx.limits = ScanLimits { keep_min: 0, max_files_per_dir: usize::MAX };
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let listing = list_dir(&dir, &ctx, false);
+        stack.extend(listing.dirs.iter().map(|d| dir.join(&d.0)));
+        folder(&dir, listing.files);
     }
 }
 
@@ -497,6 +580,29 @@ mod tests {
         assert!(ok);
         assert!(t.find_child(a, "big.bin").is_some());
         assert!(t.find_child(a, "loop").is_none());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn scans_several_places_into_one_tree() {
+        let base = std::env::temp_dir().join(format!("sqd-test-all-{}", std::process::id()));
+        for d in ["one", "two"] {
+            fs::create_dir_all(base.join(d)).unwrap();
+            fs::write(base.join(d).join("f.mp4"), vec![1u8; 2_000_000]).unwrap(); // big enough to keep its own node
+        }
+        let places: Vec<String> = ["one", "two"].iter().map(|d| base.join(d).to_string_lossy().into_owned()).collect();
+        let scan = start_all(places.clone(), "All".into());
+        while !scan.progress.is_done() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let t = scan.tree.read().unwrap();
+        for p in &places {
+            let file = Path::new(p).join("f.mp4");
+            let (id, exact) = t.find_path(&file.to_string_lossy());
+            assert!(exact);
+            assert_eq!(t.path_buf(id), file);
+        }
+        assert_eq!(scan.progress.types.as_ref().unwrap().lock().unwrap().groups[0].count, 2);
         fs::remove_dir_all(&base).unwrap();
     }
 

@@ -53,6 +53,11 @@ fn main() {
     if args.first().map(|a| a == "--taskmgr").unwrap_or(false) {
         std::process::exit(taskmgr::elevated_main(args.get(1).map(|s| s.as_str())));
     }
+    // Elevated child of the "Fast scan" button on the Disks tab.
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "--mft") {
+        std::process::exit(scan::mft::elevated_main(args.get(1).map(|s| s.as_str())));
+    }
     // Elevated child of a switch in the Startup tab.
     #[cfg(feature = "gui")]
     if args.first().is_some_and(|a| a == "--startup") {

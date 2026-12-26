@@ -86,6 +86,7 @@ impl App {
         }
         self.panel_ui(ui, panel, si);
         self.collector_ui(ui, collector, si);
+        self.fast_scan_button(ui, chart, si);
 
         // Linux: follow the view with inotify watches
         let s = &mut self.sessions[si];
@@ -102,6 +103,31 @@ impl App {
             }
         }
         let _ = theme;
+    }
+
+    /// A whole NTFS drive can be read from its file index, with administrator rights.
+    fn fast_scan_button(&mut self, ui: &mut Ui, chart: Rect, si: usize) {
+        let s = &self.sessions[si];
+        let Target::Volume(v) = &s.target else { return };
+        let fast_already = s.progress.status.lock().unwrap().starts_with("Fast") || s.tree.read().unwrap().source != crate::tree::Source::Local;
+        if !cfg!(windows) || !v.fs.eq_ignore_ascii_case("ntfs") || fast_already || s.delete.is_some() {
+            return;
+        }
+        let waiting = self.fast.is_some();
+        let label = match self.fast.as_ref().map(|f| f.1.progress.fraction()) {
+            Some(Some(done)) => format!("Fast scan {:.0}%", done * 100.0),
+            Some(None) => "Fast scan running…".into(),
+            None => "Fast scan (admin)".into(),
+        };
+        let r = Rect::from_min_size(Pos2::new(chart.left() + 12.0, chart.top() + 44.0), Vec2::new(150.0, 28.0));
+        let resp = super::procs::pill(ui, r, Id::new("fast-scan"), &label, &self.theme, waiting);
+        if resp.on_hover_text("Reads the drive's file index, much faster. Windows asks for administrator permission.").clicked() && !waiting {
+            #[cfg(windows)]
+            {
+                let handle = crate::scan::mft::start(v.mount.clone(), v.name.clone());
+                self.fast = Some((s.target.clone(), handle));
+            }
+        }
     }
 
     fn top_bar(&mut self, ui: &mut Ui, bar: Rect, si: usize) {
@@ -429,6 +455,7 @@ impl App {
             let pts: Vec<Pos2> = (0..=32).map(|i| geo.point(r0 - 5.0, a0 + i as f32 / 32.0 * 1.4)).collect();
             p.add(Shape::line(pts, Stroke::new(2.5, theme.accent2)));
             if let Some(f) = frac {
+                let f = ui.ctx().animate_value_with_time(Id::new(("scan-ring", si)), f, 0.4);
                 widgets::ring(p, geo.center, r0 + 1.0, 2.0, f, theme.accent, Color32::TRANSPARENT);
             }
             self.scan_pill(p, chart, si);
@@ -449,6 +476,14 @@ impl App {
         let txt = match frac {
             Some(f) => trf("{status} · {percent}% · {files} files · {size}", &[("status", &tr_status(&status)), ("percent", &format!("{:.0}", f * 100.0)), ("files", &crate::tree::fmt_count_compact(files)), ("size", &fmt_size(bytes))]),
             None => trf("{status} · {files} files · {size}", &[("status", &tr_status(&status)), ("files", &crate::tree::fmt_count_compact(files)), ("size", &fmt_size(bytes))]),
+        };
+        // the fast scan has nothing to count until it hands everything over
+        // until the administrator's half says something, the prompt is still up
+        let waiting = status == "Fast scan" && frac.is_none();
+        let txt = if waiting { "Waiting for Windows permission…".to_string() } else { txt };
+        let txt = match pr.time_left() {
+            Some(l) => format!("{txt} · {l}"),
+            None => txt,
         };
         let g = p.layout_no_wrap(txt.clone(), bold(12.0), theme.text);
         let pill = Rect::from_center_size(Pos2::new(chart.center().x, chart.top() + 18.0), Vec2::new(g.size().x + 40.0, 30.0));
@@ -539,7 +574,13 @@ impl App {
         if pv.skip > 0 {
             kids = kids.split_off(pv.skip.min(kids.len()));
         }
+        let by_name = self.disk_list.by_name;
+        if by_name {
+            // the grouped leftovers have no names of their own: they stay last
+            kids.sort_by_cached_key(|c| (matches!(t.get(*c).kind, Kind::SmallFiles | Kind::Hidden), node_label(&t, *c).to_lowercase()));
+        }
         let title = if pv.node == t.root && pv.skip == 0 { s.title.clone() } else { view_label(&t, pv) };
+        let inside = s.view != View::node(t.root);
         let files = t.get(pv.node).files;
         let inner = panel.shrink2(Vec2::new(18.0, 16.0));
 
@@ -547,9 +588,10 @@ impl App {
         let p = ui.painter().clone();
         let size_txt = fmt_size(sunburst::view_size(&t, pv));
         let sg = p.layout_no_wrap(size_txt.clone(), display(20.0), theme.text);
-        let tw = inner.width() - sg.size().x - 14.0;
+        let lead = if inside { 30.0 } else { 0.0 };
+        let tw = inner.width() - sg.size().x - 14.0 - lead;
         let tt = widgets::truncate(&p, &title, &display(18.0), tw);
-        p.text(inner.left_top() + Vec2::new(0.0, 2.0), Align2::LEFT_TOP, tt, display(20.0), theme.text);
+        p.text(inner.left_top() + Vec2::new(lead, 2.0), Align2::LEFT_TOP, tt, display(20.0), theme.text);
         p.galley(Pos2::new(inner.right() - sg.size().x, inner.top() + 1.0), sg, theme.text);
         // live counts change fast: keep them compact until the scan is done
         let count = |n: u64| if s.is_scanning() { crate::tree::fmt_count_compact(n) } else { fmt_count(n) };
@@ -565,13 +607,29 @@ impl App {
             p.galley(inner.left_top() + Vec2::new(0.0, 56.0), g, theme.text_dim);
         }
 
+        // how the list is sorted, and whether it is by type
+        let by_type = self.disk_list.by_type;
+        let mut picked = None;
+        let mut x = inner.left();
+        for (label, w, active, id) in [("Largest", 78.0, !by_name, 0), ("Name", 64.0, by_name, 1), ("By type", 78.0, by_type, 2)] {
+            if id == 2 {
+                x = inner.right() - w;
+            }
+            let r = Rect::from_min_size(Pos2::new(x, inner.top() + 50.0 + note_h), Vec2::new(w, 24.0));
+            if super::procs::pill(ui, r, Id::new(("list-sort", id)), label, &theme, active).clicked() {
+                picked = Some(id);
+            }
+            x += w + 6.0;
+        }
+
         // rows
         let row_h = 30.0;
-        let top = inner.top() + 58.0 + note_h;
+        let top = inner.top() + 84.0 + note_h;
         let footer_h = if pv.node == t.root && matches!(s.target, Target::Volume(_)) { 64.0 } else { 26.0 };
         let avail = inner.bottom() - footer_h - top;
         let max_rows = ((avail / row_h).floor() as usize).max(1);
-        let overflow = kids.len() > max_rows;
+        // by name the list scrolls; by size it matches the chart, and ends in "more"
+        let overflow = !by_name && kids.len() > max_rows;
         let show = if overflow { max_rows - 1 } else { kids.len() };
         struct Row {
             node: u32,
@@ -603,10 +661,40 @@ impl App {
         let is_root_volume = pv.node == t.root && pv.skip == 0;
         drop(t);
 
+        if inside {
+            let r = Rect::from_min_size(inner.left_top() + Vec2::new(-4.0, 2.0), Vec2::splat(26.0));
+            if widgets::icon_button(ui, r, Id::new(("list-back", si)), Icon::Back, &theme, true).on_hover_text("Back").clicked() {
+                let s = &mut self.sessions[si];
+                if !s.go_back() {
+                    s.go_up();
+                }
+                self.sfx(Sfx::BlipDown);
+            }
+        }
+
         let mut new_hover = None;
         let mut action: Option<(u32, Kind, u8)> = None; // 0 click, 1 double, 2 context
+        match picked {
+            Some(2) => self.disk_list.by_type = !by_type,
+            Some(id) => self.disk_list.by_name = id == 1,
+            None => {}
+        }
+        if by_type {
+            self.types_ui(ui, Rect::from_min_max(Pos2::new(inner.left() - 8.0, top), Pos2::new(inner.right() + 8.0, inner.bottom())), si);
+            return;
+        }
+
+        let list = Rect::from_min_max(Pos2::new(inner.left() - 8.0, top), Pos2::new(inner.right() + 8.0, inner.bottom() - footer_h));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list));
+        // rows are dragged to the collector, so dragging must not scroll
+        let by_hand = egui::containers::scroll_area::ScrollSource::SCROLL_BAR | egui::containers::scroll_area::ScrollSource::MOUSE_WHEEL;
+        egui::ScrollArea::vertical().id_salt(("panel-list", si, pv.node)).auto_shrink([false, false]).scroll_source(by_hand).show(&mut child, |ui| {
+        let (area, _) = ui.allocate_exact_size(Vec2::new(list.width(), rows.len() as f32 * row_h), Sense::hover());
         for (k, r) in rows.iter().enumerate() {
-            let rr = Rect::from_min_size(Pos2::new(inner.left() - 8.0, top + k as f32 * row_h), Vec2::new(inner.width() + 16.0, row_h - 2.0));
+            let rr = Rect::from_min_size(Pos2::new(list.left(), area.top() + k as f32 * row_h), Vec2::new(inner.width() + 16.0, row_h - 2.0));
+            if !ui.is_rect_visible(rr) {
+                continue;
+            }
             let id = Id::new(("row", si, r.node));
             let resp = ui.interact(rr, id, Sense::click_and_drag());
             let hl = resp.hovered() || selected == Some(r.node);
@@ -655,6 +743,7 @@ impl App {
                 action = Some((r.node, r.kind, 2));
             }
         }
+        });
         if let Some((n, rest, v)) = more {
             let rr = Rect::from_min_size(Pos2::new(inner.left() - 8.0, top + show as f32 * row_h), Vec2::new(inner.width() + 16.0, row_h - 2.0));
             let id = Id::new(("row-more", si));
@@ -679,8 +768,10 @@ impl App {
         let fy = inner.bottom() - footer_h + 8.0;
         p.line_segment([Pos2::new(inner.left(), fy - 6.0), Pos2::new(inner.right(), fy - 6.0)], Stroke::new(1.0, with_alpha(theme.stroke, 0.7)));
         if is_root_volume {
-            if let Target::Volume(v) = &self.sessions[si].target {
-                let free = if crate::scan::demo::enabled() { v.available } else { crate::scan::platform::volume_space(std::path::Path::new(&v.mount)).map(|x| x.1).unwrap_or(v.available) };
+            if matches!(self.sessions[si].target, Target::Volume(_)) {
+                // as the chart reads it, every couple of seconds: asking the drive
+                // on every frame holds the window up whenever the drive is busy
+                let free = self.sessions[si].free_space;
                 let collected = self.sessions[si].collected_size();
                 p.circle_filled(Pos2::new(inner.left() + 8.0, fy + 10.0), 4.0, theme.text_dim);
                 p.text(Pos2::new(inner.left() + 22.0, fy + 10.0), Align2::LEFT_CENTER, tr("Free space"), font(13.0), theme.text_dim);
@@ -916,8 +1007,8 @@ impl App {
                 let hh = ui.ctx().animate_bool_with_time(id, resp.hovered(), 0.08);
                 let p = ui.painter();
                 p.rect_filled(rr, cr(8.0), with_alpha(theme.accent, 0.85 * hh));
-                widgets::draw_icon(p, *icon, Rect::from_center_size(Pos2::new(rr.left() + 16.0, rr.center().y), Vec2::splat(14.0)), lerp_color(theme.text_dim, Color32::WHITE, hh));
-                p.text(Pos2::new(rr.left() + 34.0, rr.center().y), Align2::LEFT_CENTER, *label, font(13.0), lerp_color(theme.text, Color32::WHITE, hh));
+                widgets::draw_icon(p, *icon, Rect::from_center_size(Pos2::new(rr.left() + 16.0, rr.center().y), Vec2::splat(14.0)), lerp_color(theme.text_dim, super::theme::ink_on(theme.accent), hh));
+                p.text(Pos2::new(rr.left() + 34.0, rr.center().y), Align2::LEFT_CENTER, *label, font(13.0), lerp_color(theme.text, super::theme::ink_on(theme.accent), hh));
                 if resp.clicked() {
                     chosen = Some(*act);
                 }

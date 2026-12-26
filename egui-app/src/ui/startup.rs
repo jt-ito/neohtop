@@ -12,8 +12,45 @@ use std::time::{Duration, Instant};
 
 type Answer = (String, Result<(), String>);
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Order {
+    #[default]
+    Name,
+    /// Those that are on first.
+    On,
+    /// By who they start for.
+    Who,
+}
+
+fn who(e: &Entry) -> &'static str {
+    match e.source {
+        _ if e.locked => "Set by your organisation",
+        Source::Store => "Store app",
+        s if s.everyone() => "All users",
+        _ => "Only you",
+    }
+}
+
+/// Equal ones stay in name order, also when reversed.
+fn arrange(entries: &mut [Entry], order: Order, reverse: bool) {
+    entries.sort_by(|a, b| {
+        let first = match order {
+            Order::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            Order::On => b.enabled.cmp(&a.enabled),
+            Order::Who => who(a).cmp(who(b)),
+        };
+        let first = if reverse { first.reverse() } else { first };
+        first.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+}
+
 #[derive(Default)]
 pub struct Startup {
+    order: Order,
+    reverse: bool,
+    /// Where each row is drawn, on its way to its place, and when that was.
+    slide: std::collections::HashMap<(u8, String), f32>,
+    slid_at: Option<Instant>,
     entries: Vec<Entry>,
     /// When the list was last read.
     at: Option<Instant>,
@@ -50,23 +87,53 @@ impl App {
         let on = self.startup.entries.iter().filter(|e| e.enabled).count();
         ui.painter().text(Pos2::new(left + w, top), Align2::RIGHT_CENTER, format!("{on} of {} on", self.startup.entries.len()), font(13.0), t.text_dim);
 
-        let list = Rect::from_min_max(Pos2::new(left, top + 50.0), Pos2::new(left + w + 14.0, screen.bottom() - 12.0));
+        // sort buttons; a second click turns the order round
+        let mut x = left + w;
+        for (order, label) in [(Order::Who, "Used by"), (Order::On, "On / off"), (Order::Name, "Name")] {
+            let active = self.startup.order == order;
+            let r = Rect::from_min_size(Pos2::new(x - 86.0, top + 14.0), Vec2::new(86.0, 26.0));
+            x -= 92.0;
+            if super::procs::pill(ui, r, Id::new("startup-sort").with(label), "", &t, active).clicked() {
+                self.startup.reverse = active && !self.startup.reverse;
+                self.startup.order = order;
+            }
+            let tr = ui.painter().text(r.center() - Vec2::new(if active { 6.0 } else { 0.0 }, 0.0), Align2::CENTER_CENTER, label, font(12.5), t.text);
+            if active {
+                let (cx, cy) = (tr.right() + 9.0, r.center().y);
+                let d = if self.startup.reverse { -1.0 } else { 1.0 };
+                ui.painter().add(egui::Shape::convex_polygon(vec![Pos2::new(cx - 4.0, cy - 2.5 * d), Pos2::new(cx + 4.0, cy - 2.5 * d), Pos2::new(cx, cy + 3.0 * d)], t.text, Stroke::NONE));
+            }
+        }
+
+        let list = Rect::from_min_max(Pos2::new(left, top + 52.0), Pos2::new(left + w + 14.0, screen.bottom() - 12.0));
         if self.startup.entries.is_empty() {
             ui.painter().text(Pos2::new(screen.center().x, list.top() + 60.0), Align2::CENTER_CENTER, "Nothing starts with Windows.", font(14.0), t.text_dim);
         }
         let ctx = ui.ctx().clone();
         let mut icons = 2u32;
         let mut change = None;
-        let entries = self.startup.entries.clone();
+        let mut entries = self.startup.entries.clone();
+        arrange(&mut entries, self.startup.order, self.startup.reverse);
         let blocked = self.modal.is_some();
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(list));
         egui::ScrollArea::vertical().id_salt("startup-rows").auto_shrink([false, false]).show(&mut inner, |ui| {
+            let (area, _) = ui.allocate_exact_size(Vec2::new(w, entries.len() as f32 * 64.0), Sense::hover());
+            // rows glide to their new places, as on the Processes tab
+            let now = Instant::now();
+            let dt = self.startup.slid_at.replace(now).map_or(0.0, |a| now.duration_since(a).as_secs_f32()).min(1.0 / 30.0);
+            let before = std::mem::take(&mut self.startup.slide);
             for (i, e) in entries.iter().enumerate() {
-                let (slot, _) = ui.allocate_exact_size(Vec2::new(w, 64.0), Sense::hover());
-                if !ui.is_rect_visible(slot) {
+                let key = (e.source as u8, e.id.clone());
+                let to = i as f32 * 64.0;
+                let at = before.get(&key).map_or(to, |from| super::procs::glide(*from, to, dt));
+                self.startup.slide.insert(key, at);
+                if at != to {
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                }
+                let r = Rect::from_min_size(area.min + Vec2::new(0.0, at), Vec2::new(w, 56.0));
+                if !ui.is_rect_visible(r) {
                     continue;
                 }
-                let r = Rect::from_min_size(slot.min, Vec2::new(w, 56.0));
                 ui.painter().rect_filled(r, cr(10.0), t.surface);
                 ui.painter().rect_stroke(r, cr(10.0), Stroke::new(1.0, t.stroke), StrokeKind::Inside);
                 let cy = r.center().y;
@@ -80,16 +147,11 @@ impl App {
                 }
 
                 let tgl = Rect::from_center_size(Pos2::new(r.right() - 36.0, cy), Vec2::new(44.0, 26.0));
-                let who = match e.source {
-                    _ if e.locked => "Set by your organisation",
-                    Source::Store => "Store app",
-                    s if s.everyone() => "All users",
-                    _ => "Only you",
-                };
+                let who = who(e);
                 let who_r = ui.painter().text(Pos2::new(tgl.left() - 58.0, cy), Align2::RIGHT_CENTER, who, font(12.0), t.text_dim);
                 if let Some(f) = &e.file {
                     let b = Rect::from_center_size(Pos2::new(tgl.left() - 26.0, cy), Vec2::splat(28.0));
-                    let resp = ui.interact(b, Id::new("startup-file").with(i), Sense::click()).on_hover_text("Open file location");
+                    let resp = ui.interact(b, Id::new("startup-file").with((e.source as u8, &e.id)), Sense::click()).on_hover_text("Open file location");
                     if resp.hovered() {
                         ui.painter().rect_filled(b, cr(7.0), t.surface_hi);
                     }
@@ -133,5 +195,25 @@ impl App {
                 ctx.request_repaint();
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorts_the_list() {
+        let entry = |name: &str, enabled, source| Entry { name: name.into(), command: String::new(), file: None, source, id: name.into(), enabled, locked: false };
+        let mut l = vec![entry("c", true, Source::User), entry("B", false, Source::Store), entry("a", false, Source::Machine), entry("d", true, Source::User)];
+        let mut names = |order, reverse| {
+            arrange(&mut l, order, reverse);
+            l.iter().map(|e| e.name.clone()).collect::<String>()
+        };
+        assert_eq!(names(Order::Name, false), "aBcd");
+        assert_eq!(names(Order::Name, true), "dcBa");
+        assert_eq!(names(Order::On, false), "cdaB");
+        assert_eq!(names(Order::On, true), "aBcd");
+        assert_eq!(names(Order::Who, false), "acdB");
     }
 }
