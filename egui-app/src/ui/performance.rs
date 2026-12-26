@@ -128,7 +128,11 @@ impl App {
                 lines(ui, graph, &data, shown_span(&data, 60.0), gap, top, &[c]);
                 let p = ui.painter();
                 let x = graph.right() + 10.0;
-                p.text(Pos2::new(x, r.top() + 20.0), Align2::LEFT_CENTER, widgets::truncate(p, &d.title, &bold(13.0), r.right() - x - 32.0), bold(13.0), t.text);
+                let title = widgets::truncate(p, &d.title, &bold(13.0), r.right() - x - 32.0);
+                if title != d.title {
+                    resp.clone().on_hover_text(&d.title);
+                }
+                p.text(Pos2::new(x, r.top() + 20.0), Align2::LEFT_CENTER, title, bold(13.0), t.text);
                 p.text(Pos2::new(x, r.top() + 39.0), Align2::LEFT_CENTER, widgets::truncate(p, &d.value, &font(11.5), r.right() - x - 8.0), font(11.5), t.text_dim);
                 if can_split {
                     let ink = if below { color(&d.series, &t) } else { t.text_dim };
@@ -179,7 +183,11 @@ impl App {
         let series = d.series.clone();
         ui.painter().text(Pos2::new(rect.left(), rect.top() + 14.0), Align2::LEFT_CENTER, &d.title, bold(20.0), t.text);
         let name = widgets::truncate(ui.painter(), &d.name, &font(12.5), rect.width());
-        ui.painter().text(Pos2::new(rect.left(), rect.top() + 40.0), Align2::LEFT_CENTER, name, font(12.5), t.text_dim);
+        let cut = name != d.name;
+        let drawn = ui.painter().text(Pos2::new(rect.left(), rect.top() + 40.0), Align2::LEFT_CENTER, name, font(12.5), t.text_dim);
+        if cut {
+            ui.interact(drawn, Id::new("perf-name").with(&d.title), Sense::hover()).on_hover_text(&d.name);
+        }
 
         let chosen = minutes as f32 * 60.0;
         let data = self.procs.history(&series, chosen, edge);
@@ -257,8 +265,13 @@ impl App {
                 }
                 continue;
             }
-            let value = widgets::truncate(ui.painter(), value, &bold(15.0), col - 10.0);
-            ui.painter().text(at + Vec2::new(0.0, 19.0), Align2::LEFT_CENTER, value, bold(15.0), t.text);
+            let shown = widgets::truncate(ui.painter(), value, &bold(15.0), col - 10.0);
+            let cut = shown != *value;
+            let drawn = ui.painter().text(at + Vec2::new(0.0, 19.0), Align2::LEFT_CENTER, shown, bold(15.0), t.text);
+            // cut off: the whole of it on hover
+            if cut {
+                ui.interact(drawn, Id::new("perf-fact").with((&d.title, *label)), Sense::hover()).on_hover_text(value);
+            }
         }
     }
 }
