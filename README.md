@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="#download">Download</a> · <a href="#processes">Processes</a> · <a href="#startup">Startup</a> · <a href="#disks">Disks</a> · <a href="#duplicates">Duplicates</a> · <a href="#build-it-yourself">Build it yourself</a>
+  <a href="#download">Download</a> · <a href="#processes">Processes</a> · <a href="#performance">Performance</a> · <a href="#startup">Startup</a> · <a href="#disks">Disks</a> · <a href="#duplicates">Duplicates</a> · <a href="#build-it-yourself">Build it yourself</a>
 </p>
 
 <p align="center">
@@ -43,16 +43,20 @@ It's mainly tested on Windows 11. The Ubuntu and Mac versions get automatic chec
 - **Look closer.** The info button shows a process's parent, executable and full command line, with a button to copy the path.
 - **Right-click for more.** Open the file location, search for the name online, change the priority, or end a process along with everything it started.
 - **End it safely.** Ending anything takes a second click, and NeoHtop first checks that it's still the same process. Windows' own core processes can't be ended as a group.
-- **The whole machine at a glance.** Cards for CPU (per core), memory, GPU, storage, uptime and network, most with a short history. Click CPU, memory, GPU or network for a large graph of up to an hour.
+- **The whole machine at a glance.** Cards for CPU (per core), memory, GPU, storage, uptime and network, most with a short history. Click one of the graphed cards to open it on the Performance tab.
 - **Your pace.** Refresh every 1, 1.5 or 3 seconds, or pause.
 
 <p align="center">
   <img src="egui-app/screenshots/process-details.png" alt="Details of a process: parent, status, memory, executable and command line" width="860">
 </p>
 
+## Performance
+
 <p align="center">
-  <img src="egui-app/screenshots/graph.png" alt="A large graph of network traffic over the last five minutes" width="860">
+  <img src="egui-app/screenshots/performance.png" alt="The Performance tab: processor, memory, drives, network adapters and GPUs listed beside a large CPU graph" width="860">
 </p>
+
+Every processor, drive, network adapter and GPU has its own entry and graph, much like Task Manager. Choose the last 2, 5, 15 or 60 minutes, and point at the graph to read any moment.
 
 GPU load and memory work for NVIDIA, AMD and Intel on Windows, and for NVIDIA and AMD on Linux. Intel on Linux shows only the name. On a Mac you see the load and the memory in use. On Windows, the Disk column also counts reads that come from memory.
 
@@ -72,7 +76,7 @@ reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Executi
   <img src="egui-app/screenshots/startup.png" alt="The Startup tab: apps that start with Windows, each with a switch" width="860">
 </p>
 
-See everything that starts when you sign in to Windows, including Store apps, and switch it on or off. It works like Task Manager: the app stays installed, and you can turn it back on at any time. Entries for all users need administrator permission. This tab is on Windows only.
+See everything that starts when you sign in to Windows, including Store apps, and switch it on or off. Sort the list by name, by whether it's on, or by who it starts for. It works like Task Manager: the app stays installed, and you can turn it back on at any time. Entries for all users need administrator permission. This tab is on Windows only.
 
 ## Disks
 
@@ -89,12 +93,19 @@ Pick a drive, folder, server or cloud account, and see what fills it as rings or
   </tr>
 </table>
 
-- **See where the space went.** Click to zoom in, and click the centre of the rings to go back.
+- **See where the space went.** Click to zoom in. Go back with the arrow beside the list or the centre of the rings.
+- **One drive or all of them.** Scan a drive on its own, or every drive at once in a single view. Drive scans show roughly how long is left.
+- **Fast scan (Windows).** For NTFS drives, **Fast scan** reads the drive's file index instead of opening every folder, as WizTree does. It needs administrator permission. On a large, busy drive it took about 20 seconds, where a normal scan took over three minutes.
+- **By type.** See how much is videos, photos, music, documents and more, and open a type to list its largest files. It fills in while the scan runs. Sort any list by size or name.
 - **Collect, then clean up.** Drag slices or list rows into the collector, then move them to the Trash, delete them for good, or back them up first. Permanent deletion can also overwrite files three times. On SSDs some old data may survive that, so rely on disk encryption for real protection.
 - **Hard to break things.** System folders, your home folder and whole drives can't be deleted. App and settings folders come with a warning.
 - **Real sizes.** The chart shows the space files actually take. Files that exist only in the cloud count as zero.
-- **Stays current.** The chart updates when files change on disk.
+- **Stays current.** The chart updates when files change on disk, except in the all-drives view, which updates when you rescan.
 - **Servers and cloud storage.** Scan a server over SSH, or cloud storage such as S3, Google Drive and Dropbox through [rclone](https://rclone.org), which NeoHtop can install for you.
+
+<p align="center">
+  <img src="egui-app/screenshots/by-type.png" alt="A scanned drive with its files totalled by type: photos, archives, videos, documents and music" width="860">
+</p>
 
 ### Duplicates
 
@@ -112,7 +123,7 @@ Files are compared in full. The exceptions are large photos and videos, which ar
   <img src="egui-app/screenshots/themes.png" alt="The Processes tab in four themes: Cyberpunk, Nord, GitHub Light and Dracula" width="860">
 </p>
 
-Choose from 24 themes in NeoHtop's style, from Catppuccin to Cyberpunk, along with SquirrelDisk's own. Most of the Disks tab is available in 25 languages. The Processes and Startup tabs are in English only for now.
+Choose from 24 themes in NeoHtop's style, from Catppuccin to Cyberpunk, along with SquirrelDisk's own. Most of the Disks tab is available in 25 languages. The Processes, Performance and Startup tabs, and the newest parts of the Disks tab, are in English only for now.
 
 ## Build it yourself
 
