@@ -66,6 +66,9 @@ pub struct Settings {
     pub cli_offered: bool,
     /// Processes tab: one row per app, which opens to its processes.
     pub group_apps: bool,
+    /// Startup tab: what it was last sorted by ("name", "on" or "used").
+    pub startup_sort: String,
+    pub startup_reverse: bool,
 }
 
 impl Default for Settings {
@@ -85,6 +88,8 @@ impl Default for Settings {
             folder_menu: false,
             cli_offered: false,
             group_apps: true,
+            startup_sort: "name".into(),
+            startup_reverse: false,
         }
     }
 }

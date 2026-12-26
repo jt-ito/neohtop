@@ -36,6 +36,21 @@ pub enum SortBy {
     Run,
 }
 
+impl SortBy {
+    fn label(&self) -> &'static str {
+        match self {
+            SortBy::Name => "name",
+            SortBy::Pid => "PID",
+            SortBy::Status => "status",
+            SortBy::Cpu => "CPU",
+            SortBy::Ram => "RAM",
+            SortBy::Virt => "VIRT",
+            SortBy::Disk => "disk",
+            SortBy::Run => "run time",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Row {
     pub pid: u32,
@@ -84,6 +99,9 @@ enum Kind {
 struct Line {
     row: Row,
     kind: Kind,
+    /// Higher up than the sorting would put it, only because it is open:
+    /// the place it has earned, counted from 1.
+    held: Option<usize>,
 }
 
 /// What a click on "end" is about. Processes go by pid and start time.
@@ -154,6 +172,10 @@ pub struct Procs {
     pub hist: VecDeque<Sample>,
     /// What the Performance tab shows, and the minutes its graph covers.
     pub perf: Series,
+    /// A second graph shown under the first, when the space is split.
+    pub perf_below: Option<Series>,
+    /// The processor's temperature, where the system tells (Linux).
+    cpu_temp: Option<f32>,
     pub graph_min: u64,
     pub gpus: Vec<crate::gpu::GpuDevice>,
     io: Disks,
@@ -177,6 +199,8 @@ pub struct Procs {
     pub page: usize,
     pub per_page: usize,
     pub pinned: Vec<u32>,
+    /// Scroll the table back up on the next frame.
+    to_top: bool,
     /// What awaits a second click to be ended, and since when.
     pub confirm: Option<(End, Instant)>,
     pub grouped: bool,
@@ -279,6 +303,8 @@ impl Default for Procs {
             disk_at: Instant::now() - Duration::from_secs(60),
             hist: VecDeque::new(),
             perf: Series::Cpu,
+            perf_below: None,
+            cpu_temp: None,
             graph_min: 5,
             gpus: Vec::new(),
             io: Disks::new(),
@@ -299,6 +325,7 @@ impl Default for Procs {
             page: 0,
             per_page: 25,
             pinned: Vec::new(),
+            to_top: false,
             confirm: None,
             grouped: true,
             slide: Default::default(),
@@ -373,6 +400,33 @@ fn fmt_run(secs: u64) -> String {
     format!("{}h {}m {}s", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
+fn degrees(c: f32) -> String {
+    format!("{c:.0} °C")
+}
+
+/// The processor's temperature, from the sensor its driver offers. Windows has
+/// no such thing without a kernel driver of one's own, so there is none there.
+fn cpu_temperature() -> Option<f32> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    std::fs::read_dir("/sys/class/hwmon")
+        .ok()?
+        .flatten()
+        .filter(|h| std::fs::read_to_string(h.path().join("name")).is_ok_and(|n| matches!(n.trim(), "coretemp" | "k10temp" | "zenpower" | "cpu_thermal")))
+        // thousandths of a degree; with several processors, the hottest
+        .filter_map(|h| std::fs::read_to_string(h.path().join("temp1_input")).ok()?.trim().parse::<f32>().ok())
+        .map(|v| v / 1000.0)
+        .max_by(f32::total_cmp)
+}
+
+/// The time ranges, in minutes, that there is enough history for: the shortest
+/// one always, the others once that much has been recorded.
+pub fn ranges(recorded: f32) -> impl DoubleEndedIterator<Item = u64> + Clone {
+    // the oldest reading is dropped at an hour, so allow a few seconds
+    [2, 5, 15, 60].into_iter().filter(move |m| *m == 2 || recorded + 5.0 >= (*m * 60) as f32)
+}
+
 fn fmt_uptime(secs: u64) -> String {
     format!("{}d {}h {}m", secs / 86400, secs / 3600 % 24, secs / 60 % 60)
 }
@@ -416,6 +470,7 @@ impl Procs {
             (d.mount_point().to_string_lossy().into_owned(), d.usage().read_bytes as f64 * per, d.usage().written_bytes as f64 * per)
         }).collect();
         self.gpus = self.gpu_mon.collect();
+        self.cpu_temp = cpu_temperature();
         let la = System::load_average();
         self.load = [la.one, la.five, la.fifteen];
         self.record(self.at);
@@ -468,6 +523,11 @@ impl Procs {
         self.hist.iter().skip(self.hist.len().saturating_sub(HIST)).filter_map(|h| h.v.iter().find(|x| x.0 == *s).map(|x| x.1[0])).collect()
     }
 
+    /// How many seconds of history there are.
+    pub fn recorded(&self) -> f32 {
+        self.hist.front().map_or(0.0, |s| s.at.elapsed().as_secs_f32())
+    }
+
     /// Where a graph's right edge is, and how far that is behind the clock. It
     /// runs a little late, so the next reading slides in from outside instead of
     /// popping up; paused, it stands on the last one.
@@ -509,7 +569,7 @@ impl Procs {
         let pct = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 * 100.0 } else { 0.0 };
         let cpu = if crate::scan::demo::enabled() { "Demo Processor".into() } else { self.sys.cpus().first().map_or_else(String::new, |c| c.brand().trim().to_string()) };
         let mut v = vec![
-            Device { series: Series::Cpu, title: "CPU".into(), name: cpu, value: format!("{:.0}%", self.cpu_total) },
+            Device { series: Series::Cpu, title: "CPU".into(), name: cpu, value: format!("{:.0}%", self.cpu_total) + &self.cpu_temp.map_or_else(String::new, |c| format!(" · {}", degrees(c))) },
             Device { series: Series::Mem, title: "Memory".into(), name: format!("{} in all", fmt_size(self.mem_total)), value: format!("{} ({:.0}%)", fmt_size(self.mem_used), pct(self.mem_used, self.mem_total)) },
         ];
         for d in &self.drives {
@@ -526,7 +586,7 @@ impl Procs {
         }
         for (i, g) in self.gpus.iter().enumerate() {
             let title = if self.gpus.len() > 1 { format!("GPU {}", i + 1) } else { "GPU".into() };
-            v.push(Device { series: Series::Gpu(i), title, name: g.name.clone(), value: g.utilization.map_or("No load reading".into(), |u| format!("{u:.0}%")) });
+            v.push(Device { series: Series::Gpu(i), title, name: g.name.clone(), value: g.utilization.map_or("No load reading".into(), |u| format!("{u:.0}%")) + &g.temp.map_or_else(String::new, |c| format!(" · {}", degrees(c))) });
         }
         v
     }
@@ -538,13 +598,16 @@ impl Procs {
     /// The figures below a Performance graph.
     pub fn facts(&self, s: &Series) -> Vec<(&'static str, String)> {
         match s {
-            Series::Cpu => vec![
+            Series::Cpu => [
                 ("Utilization", format!("{:.1}%", self.cpu_total)),
                 ("Logical processors", self.cores.len().to_string()),
                 ("Processes", self.rows.len().to_string()),
                 ("Busiest processor", format!("{:.0}%", self.cores.iter().copied().fold(0.0, f32::max))),
                 ("Uptime", fmt_uptime(if crate::scan::demo::enabled() { 5 * 3600 + 12 * 60 } else { System::uptime() })),
-            ],
+            ]
+            .into_iter()
+            .chain(self.cpu_temp.map(|c| ("Temperature", degrees(c))))
+            .collect(),
             Series::Mem => vec![
                 ("In use", fmt_size(self.mem_used)),
                 ("Available", fmt_size(self.mem_total.saturating_sub(self.mem_used))),
@@ -574,6 +637,7 @@ impl Procs {
                 let mut v = vec![("Utilization", g.utilization.map_or("—".into(), |u| format!("{u:.1}%")))];
                 v.extend(g.mem_used.map(|m| ("Memory in use", fmt_size(m))));
                 v.extend(g.mem_total.map(|m| ("Memory in all", fmt_size(m))));
+                v.extend(g.temp.map(|c| ("Temperature", degrees(c))));
                 v
             }
         }
@@ -632,7 +696,7 @@ impl Procs {
             let gpu = 63.0 + 17.0 * wave(2.0, s);
             let built_in = 11.0 + 7.0 * wave(7.0, s);
             self.gpus = [("Demo Graphics", gpu, 6_800, 12_000), ("Demo Integrated Graphics", built_in, 900, 16_000)]
-                .map(|(name, load, used, total)| crate::gpu::GpuDevice { name: name.into(), utilization: Some(load), mem_used: Some(used * MB), mem_total: Some(total * MB) })
+                .map(|(name, load, used, total)| crate::gpu::GpuDevice { name: name.into(), utilization: Some(load), mem_used: Some(used * MB), mem_total: Some(total * MB), temp: Some((30.0 + load * 0.5).round()) })
                 .into();
             self.mem_total = 32_000 * MB;
             let ago = Duration::from_millis(self.interval_ms * (steps - 1 - k));
@@ -735,18 +799,30 @@ impl Procs {
             .collect();
         // equal ones by pid, so they don't jump about
         heads.sort_by(|a, b| self.order(&a.0, &b.0).then(a.0.pid.cmp(&b.0.pid)));
-        // pinned processes always float to the top
-        heads.sort_by_key(|h| !h.2.iter().any(|r| self.pinned.contains(&r.pid)));
+        // pinned processes always float to the top, then the apps being looked
+        // into, so they don't move away as the readings change
+        let mut heads: Vec<_> = heads.into_iter().enumerate().collect();
+        heads.sort_by_key(|(_, h)| {
+            if h.2.iter().any(|r| self.pinned.contains(&r.pid)) {
+                0
+            } else if h.2.len() > 1 && self.open.contains(&h.1) {
+                1
+            } else {
+                2
+            }
+        });
         let mut out = Vec::new();
-        for (row, key, rows) in heads {
+        for (at, (rank, (row, key, rows))) in heads.into_iter().enumerate() {
             if rows.len() == 1 {
-                out.push(Line { row, kind: Kind::One });
+                out.push(Line { row, kind: Kind::One, held: None });
                 continue;
             }
             let open = self.open.contains(&key);
-            out.push(Line { row, kind: Kind::Head(rows.len(), open) });
+            let pinned = rows.iter().any(|r| self.pinned.contains(&r.pid));
+            let held = (open && !pinned && at < rank).then_some(rank + 1);
+            out.push(Line { row, kind: Kind::Head(rows.len(), open), held });
             if open {
-                out.extend(rows.into_iter().map(|r| Line { row: r.clone(), kind: Kind::Child }));
+                out.extend(rows.into_iter().map(|r| Line { row: r.clone(), kind: Kind::Child, held: None }));
             }
         }
         (out, total)
@@ -1423,12 +1499,14 @@ impl App {
         let mut table = ui.new_child(egui::UiBuilder::new().max_rect(list));
         let scroll = egui::ScrollArea::vertical().id_salt(("proc-rows", page)).auto_shrink([false, false]);
         let scroll = if blocked { scroll.scroll_source(egui::containers::scroll_area::ScrollSource::NONE) } else { scroll };
+        let scroll = if std::mem::take(&mut self.procs.to_top) { scroll.vertical_scroll_offset(0.0) } else { scroll };
         scroll.show(&mut table, |ui| {
         let (area, _) = ui.allocate_exact_size(Vec2::new(list.width(), page_rows.len() as f32 * ROW_H), Sense::hover());
         // rows that change place glide there; drawn frames are only asked for while one is moving
         let dt = std::mem::replace(&mut self.procs.slid_at, Instant::now()).elapsed().as_secs_f32().min(1.0 / 30.0);
         let before = std::mem::take(&mut self.procs.slide);
-        for (n, Line { row: Row { pid, start, name, status, cpu, ram, virt, disk, run, exe, .. }, kind }) in page_rows.iter().enumerate() {
+        for (n, Line { row: Row { pid, start, name, status, cpu, ram, virt, disk, run, exe, .. }, kind, .. }) in page_rows.iter().enumerate() {
+            let held = page_rows[n].held;
             let key = (*pid, matches!(kind, Kind::Head(..)));
             let to = n as f32 * ROW_H;
             let at = before.get(&key).map_or(to, |from| glide(*from, to, dt));
@@ -1500,6 +1578,20 @@ impl App {
             } else {
                 ui.painter().text(Pos2::new(col_x[1] + 6.0, cy), Align2::LEFT_CENTER, pid.to_string(), mono.clone(), t.text_dim);
             }
+            // say why it is up here: it has not earned the place
+            if let Some(rank) = held {
+                let by = self.procs.sort.label();
+                let galley = ui.painter().layout_no_wrap(format!("#{rank} by {by}"), font(11.0), t.accent);
+                // the pin goes when the words need the whole column
+                let icon = if galley.size().x + 26.0 <= col_w(1) + 6.0 { 14.0 } else { 0.0 };
+                let chip = Rect::from_min_size(Pos2::new(col_x[1], cy - 8.5), Vec2::new(galley.size().x + 12.0 + icon, 17.0));
+                ui.painter().rect_filled(chip, cr(8.5), with_alpha(t.accent, 0.18));
+                if icon > 0.0 {
+                    super::lucide::draw(ui.painter(), Lu::Pin, Rect::from_center_size(Pos2::new(chip.left() + 11.0, cy), Vec2::splat(11.0)), t.accent);
+                }
+                ui.painter().galley(Pos2::new(chip.left() + 6.0 + icon, cy - galley.size().y / 2.0), galley, t.accent);
+                ui.interact(chip, Id::new(("held", *pid)), Sense::hover()).on_hover_text(format!("Held at the top while open. Sorted by {by} it is number {rank}."));
+            }
             ui.painter().circle_filled(Pos2::new(col_x[2] + 9.0, cy), 3.5, sdot);
             ui.painter().text(Pos2::new(col_x[2] + 20.0, cy), Align2::LEFT_CENTER, status, font(13.0), t.text);
             ui.painter().text(Pos2::new(col_x[3] + 6.0, cy), Align2::LEFT_CENTER, format!("{cpu:.1}%"), mono.clone(), cpu_col);
@@ -1548,6 +1640,7 @@ impl App {
         if let Some(key) = toggle_app {
             if !self.procs.open.remove(&key) {
                 self.procs.open.insert(key);
+                (self.procs.page, self.procs.to_top) = (0, true);
             }
         }
         if let Some(end) = do_kill {
@@ -1932,6 +2025,21 @@ mod tests {
         let key = app.row.app();
         p.open.insert(key.clone());
         assert_eq!(p.lines().0.len(), 6);
+        // an open app is held at the top, and says where the sorting would have it
+        let first = |p: &Procs| {
+            let l = &p.lines().0[0];
+            (l.row.app(), l.held)
+        };
+        assert_eq!(first(&p).0, key);
+        let earned = first(&p).1;
+        p.open.clear();
+        let lines = p.lines().0;
+        assert_eq!(earned, lines.iter().position(|l| l.row.app() == key).filter(|at| *at > 0).map(|at| at + 1));
+        // earned on its own: nothing to say
+        (p.sort, p.desc) = (SortBy::Ram, true);
+        p.open.insert(key.clone());
+        assert_eq!(first(&p), (key.clone(), None));
+        (p.sort, p.desc) = (SortBy::Cpu, true);
         p.grouped = false;
         assert_eq!(p.lines().0.len(), 5);
 
@@ -1978,7 +2086,7 @@ mod tests {
     #[test]
     fn readings_that_are_missing_are_left_out() {
         let mut p = Procs::default();
-        let gpu = |load| crate::gpu::GpuDevice { name: String::new(), utilization: load, mem_used: None, mem_total: None };
+        let gpu = |load| crate::gpu::GpuDevice { name: String::new(), utilization: load, mem_used: None, mem_total: None, temp: None };
         p.gpus = vec![gpu(None), gpu(Some(7.0))];
         p.drive_io = vec![("C:".into(), 3.0, 4.0)];
         p.record(Instant::now());

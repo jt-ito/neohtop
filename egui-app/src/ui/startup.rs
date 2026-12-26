@@ -12,14 +12,26 @@ use std::time::{Duration, Instant};
 
 type Answer = (String, Result<(), String>);
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Order {
-    #[default]
     Name,
     /// Those that are on first.
     On,
     /// By who they start for.
     Who,
+}
+
+impl Order {
+    /// How the settings file spells it.
+    const SAVED: [(Order, &'static str); 3] = [(Order::Name, "name"), (Order::On, "on"), (Order::Who, "used")];
+
+    fn saved(text: &str) -> Order {
+        Self::SAVED.iter().find(|o| o.1 == text).map_or(Order::Name, |o| o.0)
+    }
+
+    fn save_as(self) -> &'static str {
+        Self::SAVED.iter().find(|o| o.0 == self).map_or("name", |o| o.1)
+    }
 }
 
 fn who(e: &Entry) -> &'static str {
@@ -46,8 +58,6 @@ fn arrange(entries: &mut [Entry], order: Order, reverse: bool) {
 
 #[derive(Default)]
 pub struct Startup {
-    order: Order,
-    reverse: bool,
     /// Where each row is drawn, on its way to its place, and when that was.
     slide: std::collections::HashMap<(u8, String), f32>,
     slid_at: Option<Instant>,
@@ -87,20 +97,22 @@ impl App {
         let on = self.startup.entries.iter().filter(|e| e.enabled).count();
         ui.painter().text(Pos2::new(left + w, top), Align2::RIGHT_CENTER, format!("{on} of {} on", self.startup.entries.len()), font(13.0), t.text_dim);
 
-        // sort buttons; a second click turns the order round
+        // sort buttons; a second click turns the order round, and the choice is kept
+        let order_now = Order::saved(&self.settings.startup_sort);
         let mut x = left + w;
         for (order, label) in [(Order::Who, "Used by"), (Order::On, "On / off"), (Order::Name, "Name")] {
-            let active = self.startup.order == order;
+            let active = order_now == order;
             let r = Rect::from_min_size(Pos2::new(x - 86.0, top + 14.0), Vec2::new(86.0, 26.0));
             x -= 92.0;
             if super::procs::pill(ui, r, Id::new("startup-sort").with(label), "", &t, active).clicked() {
-                self.startup.reverse = active && !self.startup.reverse;
-                self.startup.order = order;
+                self.settings.startup_reverse = active && !self.settings.startup_reverse;
+                self.settings.startup_sort = order.save_as().into();
+                self.settings.save();
             }
             let tr = ui.painter().text(r.center() - Vec2::new(if active { 6.0 } else { 0.0 }, 0.0), Align2::CENTER_CENTER, label, font(12.5), t.text);
             if active {
                 let (cx, cy) = (tr.right() + 9.0, r.center().y);
-                let d = if self.startup.reverse { -1.0 } else { 1.0 };
+                let d = if self.settings.startup_reverse { -1.0 } else { 1.0 };
                 ui.painter().add(egui::Shape::convex_polygon(vec![Pos2::new(cx - 4.0, cy - 2.5 * d), Pos2::new(cx + 4.0, cy - 2.5 * d), Pos2::new(cx, cy + 3.0 * d)], t.text, Stroke::NONE));
             }
         }
@@ -113,7 +125,7 @@ impl App {
         let mut icons = 2u32;
         let mut change = None;
         let mut entries = self.startup.entries.clone();
-        arrange(&mut entries, self.startup.order, self.startup.reverse);
+        arrange(&mut entries, Order::saved(&self.settings.startup_sort), self.settings.startup_reverse);
         let blocked = self.modal.is_some();
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(list));
         egui::ScrollArea::vertical().id_salt("startup-rows").auto_shrink([false, false]).show(&mut inner, |ui| {
@@ -204,6 +216,10 @@ mod tests {
 
     #[test]
     fn sorts_the_list() {
+        for (order, text) in Order::SAVED {
+            assert!(Order::saved(text) == order && order.save_as() == text);
+        }
+        assert!(Order::saved("?") == Order::Name);
         let entry = |name: &str, enabled, source| Entry { name: name.into(), command: String::new(), file: None, source, id: name.into(), enabled, locked: false };
         let mut l = vec![entry("c", true, Source::User), entry("B", false, Source::Store), entry("a", false, Source::Machine), entry("d", true, Source::User)];
         let mut names = |order, reverse| {

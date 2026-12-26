@@ -7,6 +7,8 @@ pub struct GpuDevice {
     pub utilization: Option<f32>,
     pub mem_used: Option<u64>,
     pub mem_total: Option<u64>,
+    /// Degrees Celsius.
+    pub temp: Option<f32>,
 }
 
 /// How many GPUs are shown.
@@ -37,7 +39,7 @@ impl Monitor {
 #[cfg(any(windows, target_os = "linux"))]
 mod nvidia {
     use super::GpuDevice;
-    use nvml_wrapper::Nvml;
+    use nvml_wrapper::{enum_wrappers::device::TemperatureSensor, Nvml};
     use std::time::{Duration, Instant};
 
     #[derive(Default)]
@@ -66,6 +68,7 @@ mod nvidia {
                     utilization: d.utilization_rates().ok().map(|r| r.gpu as f32).filter(|v| (0.0..=100.0).contains(v)),
                     mem_used: mem.as_ref().map(|m| m.used),
                     mem_total: mem.as_ref().map(|m| m.total).filter(|v| *v > 0),
+                    temp: d.temperature(TemperatureSensor::Gpu).ok().map(|v| v as f32),
                 })
             })
             .collect()
@@ -91,6 +94,7 @@ mod other {
 
     struct Adapter {
         name: String,
+        id: (i32, u32),
         /// As in the counters' names: "luid_0x00000000_0x0000c2f3".
         luid: String,
         /// Its own memory, or for a GPU built into the processor what it may borrow.
@@ -112,6 +116,7 @@ mod other {
                     let shared = d.DedicatedVideoMemory < 512 << 20;
                     Adapter {
                         name: String::from_utf16_lossy(&d.Description).trim_end_matches('\0').trim().to_string(),
+                        id: (d.AdapterLuid.HighPart, d.AdapterLuid.LowPart),
                         luid: format!("luid_0x{:08x}_0x{:08x}", d.AdapterLuid.HighPart, d.AdapterLuid.LowPart),
                         total: if shared { d.SharedSystemMemory } else { d.DedicatedVideoMemory } as u64,
                         shared,
@@ -121,6 +126,25 @@ mod other {
                 .collect();
             all.sort_by_key(|a| (a.shared, std::cmp::Reverse(a.total)));
             Some(all)
+        }
+    }
+
+    /// What the driver tells Task Manager, any maker's. None when it doesn't say.
+    fn temperature(id: (i32, u32)) -> Option<f32> {
+        use windows_sys::Wdk::Graphics::Direct3D::*;
+        // SAFETY: the structures are the sizes told, and the adapter is closed again.
+        unsafe {
+            let mut open: D3DKMT_OPENADAPTERFROMLUID = std::mem::zeroed();
+            (open.AdapterLuid.HighPart, open.AdapterLuid.LowPart) = id;
+            if D3DKMTOpenAdapterFromLuid(&mut open) != 0 {
+                return None;
+            }
+            let mut data: D3DKMT_ADAPTER_PERFDATA = std::mem::zeroed();
+            let mut ask = D3DKMT_QUERYADAPTERINFO { hAdapter: open.hAdapter, Type: KMTQAITYPE_ADAPTERPERFDATA, pPrivateDriverData: (&mut data as *mut D3DKMT_ADAPTER_PERFDATA).cast(), PrivateDriverDataSize: size_of::<D3DKMT_ADAPTER_PERFDATA>() as u32 };
+            let ok = D3DKMTQueryAdapterInfo(&mut ask) == 0;
+            D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: open.hAdapter });
+            // in tenths of a degree
+            (ok && data.Temperature > 0).then(|| data.Temperature as f32 / 10.0)
         }
     }
 
@@ -244,6 +268,7 @@ mod other {
                         utilization,
                         mem_used: (!memory.is_empty()).then(|| memory.iter().sum::<f64>() as u64),
                         mem_total: Some(a.total).filter(|t| *t > 0),
+                        temp: temperature(a.id),
                     })
                 })
                 .collect()
@@ -297,6 +322,8 @@ mod other {
                     utilization: number("gpu_busy_percent").map(|v| v.min(100) as f32),
                     mem_used: number("mem_info_vram_used"),
                     mem_total: number("mem_info_vram_total").filter(|v| *v > 0),
+                    // thousandths of a degree
+                    temp: std::fs::read_dir(dir.join("hwmon")).into_iter().flatten().flatten().find_map(|h| std::fs::read_to_string(h.path().join("temp1_input")).ok()?.trim().parse::<f32>().ok()).map(|v| v / 1000.0),
                 })
             })
             .collect();
@@ -352,7 +379,7 @@ fn ioreg_entry(text: &str) -> Option<GpuDevice> {
         return None;
     }
     // Apple's chips share the computer's memory: only what's in use means something
-    Some(GpuDevice { name: name.unwrap_or("Graphics".into()), utilization, mem_used: number("\"In use system memory\"="), mem_total: None })
+    Some(GpuDevice { name: name.unwrap_or("Graphics".into()), utilization, mem_used: number("\"In use system memory\"="), mem_total: None, temp: None })
 }
 
 #[cfg(test)]

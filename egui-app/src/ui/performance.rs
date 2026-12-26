@@ -1,13 +1,14 @@
 //! Performance tab: every processor, drive, network adapter and GPU on its own, with its history.
 
 use super::app::App;
-use super::procs::{Series, HEADER_H};
+use super::lucide::Lu;
+use super::procs::{Device, Series, HEADER_H};
 use super::theme::{with_alpha, Theme};
 use super::widgets::{self, bold, cr, font};
 use crate::tree::fmt_size;
 use eframe::egui::{self, Align2, Color32, Id, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
+use std::time::Instant;
 
-const MINUTES: [u64; 4] = [2, 5, 15, 60];
 const SIDE: f32 = 250.0;
 
 fn ago(secs: f32) -> String {
@@ -77,6 +78,9 @@ impl App {
         if !devices.iter().any(|d| d.series == self.procs.perf) {
             self.procs.perf = Series::Cpu;
         }
+        if self.procs.perf_below.as_ref().is_some_and(|s| !devices.iter().any(|d| d.series == *s)) {
+            self.procs.perf_below = None;
+        }
         let (edge, late) = self.procs.graph_edge();
         let gap = (self.procs.interval_ms as f32 / 250.0).max(10.0);
 
@@ -89,7 +93,18 @@ impl App {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(side.width() - 10.0, 58.0), Sense::click());
                 let active = d.series == self.procs.perf;
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                if resp.clicked() {
+                // the button in the corner: this one too, under the chosen graph
+                let below = self.procs.perf_below.as_ref() == Some(&d.series);
+                let split = Rect::from_min_size(Pos2::new(r.right() - 28.0, r.top() + 6.0), Vec2::splat(22.0));
+                let can_split = !active && (below || ui.rect_contains_pointer(r));
+                let split_resp = can_split.then(|| ui.interact(split, Id::new("perf-split").with(&d.title), Sense::click()).on_hover_text(if below { "Close the lower graph" } else { "Split: show this one below" }));
+                if split_resp.as_ref().is_some_and(|s| s.clicked()) {
+                    self.procs.perf_below = (!below).then(|| d.series.clone());
+                } else if resp.clicked() {
+                    // picking the lower one for the top swaps them
+                    if below {
+                        self.procs.perf_below = Some(self.procs.perf.clone());
+                    }
                     self.procs.perf = d.series.clone();
                 }
                 if !ui.is_rect_visible(r) {
@@ -106,37 +121,73 @@ impl App {
                 lines(ui, graph, &data, shown_span(&data, 60.0), gap, top, &[c]);
                 let p = ui.painter();
                 let x = graph.right() + 10.0;
-                p.text(Pos2::new(x, r.top() + 20.0), Align2::LEFT_CENTER, widgets::truncate(p, &d.title, &bold(13.0), r.right() - x - 8.0), bold(13.0), t.text);
+                p.text(Pos2::new(x, r.top() + 20.0), Align2::LEFT_CENTER, widgets::truncate(p, &d.title, &bold(13.0), r.right() - x - 32.0), bold(13.0), t.text);
                 p.text(Pos2::new(x, r.top() + 39.0), Align2::LEFT_CENTER, widgets::truncate(p, &d.value, &font(11.5), r.right() - x - 8.0), font(11.5), t.text_dim);
+                if can_split {
+                    let ink = if below { color(&d.series, &t) } else { t.text_dim };
+                    super::lucide::draw(p, Lu::Rows, split.shrink(4.0), ink);
+                }
             }
         });
 
-        // ---- the chosen one
-        let series = self.procs.perf.clone();
-        let Some(d) = devices.iter().find(|d| d.series == series) else { return };
+        // ---- the chosen one, or two on top of each other
         let rect = Rect::from_min_max(Pos2::new(side.right() + 14.0, side.top()), Pos2::new(screen.right() - 16.0, screen.bottom() - 12.0));
+        let below = self.procs.perf_below.clone().and_then(|s| devices.iter().find(|d| d.series == s));
+        let Some(d) = devices.iter().find(|d| d.series == self.procs.perf) else { return };
+        let mut top_pane = rect;
+        if below.is_some() {
+            top_pane.max.y = rect.center().y - 8.0;
+        }
         let cy = rect.top() + 14.0;
-        ui.painter().text(Pos2::new(rect.left(), cy), Align2::LEFT_CENTER, &d.title, bold(20.0), t.text);
-        for (i, m) in MINUTES.iter().rev().enumerate() {
+        // only ranges there is history for; the chosen one comes back once there is
+        let offered = super::procs::ranges(self.procs.recorded());
+        let minutes = offered.clone().filter(|m| *m <= self.procs.graph_min).max().unwrap_or(2);
+        for (i, m) in offered.rev().enumerate() {
             let r = Rect::from_min_size(Pos2::new(rect.right() - 60.0 - i as f32 * 66.0, cy - 14.0), Vec2::new(60.0, 28.0));
-            let label = if *m == 60 { "1 hour".to_string() } else { format!("{m} min") };
-            if super::procs::pill(ui, r, Id::new("perf-min").with(i), &label, &t, self.procs.graph_min == *m).clicked() {
-                self.procs.graph_min = *m;
+            let label = if m == 60 { "1 hour".to_string() } else { format!("{m} min") };
+            if super::procs::pill(ui, r, Id::new("perf-min").with(m), &label, &t, minutes == m).clicked() {
+                self.procs.graph_min = m;
             }
         }
+        self.perf_pane(ui, top_pane, d, minutes, (edge, late, gap));
+        if let Some(d) = below {
+            let lower = rect.with_min_y(rect.center().y + 8.0);
+            ui.painter().line_segment([Pos2::new(rect.left(), rect.center().y), Pos2::new(rect.right(), rect.center().y)], Stroke::new(1.0, t.stroke));
+            let x = Rect::from_min_size(Pos2::new(lower.right() - 28.0, lower.top()), Vec2::splat(28.0));
+            let resp = ui.interact(x, Id::new("perf-unsplit"), Sense::click()).on_hover_text("Close this graph");
+            if resp.hovered() {
+                ui.painter().rect_filled(x, cr(7.0), t.surface_hi);
+            }
+            super::lucide::draw(ui.painter(), Lu::X, x.shrink(7.0), t.text_dim);
+            if resp.clicked() {
+                self.procs.perf_below = None;
+            }
+            self.perf_pane(ui, lower, d, minutes, (edge, late, gap));
+        }
+    }
+
+    /// One graph with its name above and its figures below.
+    fn perf_pane(&mut self, ui: &mut Ui, rect: Rect, d: &Device, minutes: u64, (edge, late, gap): (Instant, f32, f32)) {
+        let t = self.theme.clone();
+        let series = d.series.clone();
+        ui.painter().text(Pos2::new(rect.left(), rect.top() + 14.0), Align2::LEFT_CENTER, &d.title, bold(20.0), t.text);
         let name = widgets::truncate(ui.painter(), &d.name, &font(12.5), rect.width());
         ui.painter().text(Pos2::new(rect.left(), rect.top() + 40.0), Align2::LEFT_CENTER, name, font(12.5), t.text_dim);
 
-        let chosen = self.procs.graph_min as f32 * 60.0;
+        let chosen = minutes as f32 * 60.0;
         let data = self.procs.history(&series, chosen, edge);
         let span = shown_span(&data, chosen);
         let (two, percent) = (matches!(series, Series::Net(_) | Series::Disk(_)), matches!(series, Series::Cpu | Series::Mem | Series::Gpu(_)));
         let top = self.procs.scale(&series, &data);
         let show = |v: f32| if percent { format!("{v:.1}%") } else { format!("{}/s", fmt_size(v as u64)) };
         let c = color(&series, &t);
-        let facts = self.procs.facts(&series);
+        let mut facts = self.procs.facts(&series);
+        // a short pane keeps the graph and drops the figures
+        if rect.height() - 94.0 - (facts.len().div_ceil(4) as f32 * 46.0) < 90.0 {
+            facts.clear();
+        }
         let facts_h = facts.len().div_ceil(4) as f32 * 46.0;
-        let chart = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 60.0), Pos2::new(rect.right() - 74.0, (rect.bottom() - facts_h - 34.0).max(rect.top() + 140.0)));
+        let chart = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 60.0), Pos2::new(rect.right() - 74.0, (rect.bottom() - facts_h - 34.0).max(rect.top() + 110.0)));
         ui.painter().rect_filled(chart, cr(6.0), with_alpha(t.surface, 0.6));
         for i in 0..=4 {
             let v = top * i as f32 / 4.0;
@@ -152,10 +203,10 @@ impl App {
             ui.painter().text(chart.center(), Align2::CENTER_CENTER, "Collecting history…", font(13.0), t.text_faint);
         }
 
-        // redraw about as often as the lines move half a pixel: smooth, and no
-        // more work than that (a 5 minute graph needs some 5 frames a second)
+        // 30 frames a second: slower looks choppy even when a line moves only a
+        // pixel or two, and 60 costs three times as much. Only while on this tab.
         if !self.procs.paused {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32((span / chart.width() * 0.5).clamp(0.033, 0.5)));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         }
 
         // the reading under the mouse
@@ -201,6 +252,15 @@ mod tests {
         assert_eq!(pts, [Pos2::new(0.0, 10.0), Pos2::new(8.0, 10.0), Pos2::new(10.0, 50.0)]);
         end_at(&mut pts, -1.0);
         assert!(pts.is_empty());
+    }
+
+    #[test]
+    fn ranges_appear_with_the_history() {
+        let at = |secs| super::super::procs::ranges(secs).collect::<Vec<_>>();
+        assert_eq!(at(0.0), [2]);
+        assert_eq!(at(310.0), [2, 5]);
+        assert_eq!(at(899.0), [2, 5, 15]);
+        assert_eq!(at(3599.0), [2, 5, 15, 60]);
     }
 
     #[test]
